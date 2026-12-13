@@ -99,18 +99,28 @@ async function protect(subtle, key, kid, nonce, url) {
  * @returns {Promise<string>}
  */
 async function sign(subtle, key, prot, payload) {
-    const encodedProtected = b64(JSON.stringify(prot));
-    let encodedPayload;
-    if (payload === "") {
-        encodedPayload = "";
-    } else {
-        encodedPayload = b64(JSON.stringify(payload));
-    }
+    return signRaw(subtle, key, JSON.stringify(prot), payload === "" ? "" : JSON.stringify(payload));
+}
+
+/**
+ * Sign the protected header and payload exactly as given, byte for byte.
+ * Neither has to be valid JSON: this is what lets a caller hand-edit either
+ * part and still get a correctly signed (if deliberately malformed) JWS.
+ * @param {SubtleCrypto} subtle
+ * @param {CryptoKeyPair} key
+ * @param {string} protectedText
+ * @param {string} payloadText - "" for an empty payload (POST-as-GET)
+ * @returns {Promise<string>}
+ */
+async function signRaw(subtle, key, protectedText, payloadText) {
+    const encoder = new TextEncoder();
+    const encodedProtected = b64array(encoder.encode(protectedText));
+    const encodedPayload = b64array(encoder.encode(payloadText));
 
     const sig = await subtle.sign(
         {name: "ECDSA", hash: {name: "SHA-256"}},
         key.privateKey,
-        new TextEncoder().encode(encodedProtected + "." + encodedPayload)
+        encoder.encode(encodedProtected + "." + encodedPayload)
     );
 
     return JSON.stringify({
@@ -132,4 +142,4 @@ async function thumbprint(subtle, key) {
     return b64array(hash);
 }
 
-export {getOrCreateKey, protect, sign, thumbprint};
+export {getOrCreateKey, protect, sign, signRaw, thumbprint};

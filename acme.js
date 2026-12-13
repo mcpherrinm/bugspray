@@ -1,4 +1,4 @@
-import {getOrCreateKey, protect, sign, thumbprint} from "./jws.js";
+import {getOrCreateKey, protect, sign, signRaw, thumbprint} from "./jws.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -209,6 +209,44 @@ export async function buildSigned({env, url, key: keyName, kid, nonce, payload})
 }
 
 /**
+ * Build just the protected header for a request. The composer UI shows this
+ * as editable text and signs whatever the text ends up being via `signText`.
+ * @param {{env: Env, url: string, key: string, kid: string | null, nonce: string}} opts
+ * @returns {Promise<JwsProtected>}
+ */
+export async function buildProtected({env, url, key: keyName, kid, nonce}) {
+    const key = await getOrCreateKey(env.keyStore, env.subtle, keyName);
+    return await protect(env.subtle, key, kid, nonce, url);
+}
+
+/**
+ * Sign a protected header and payload verbatim (neither needs to be valid
+ * JSON), returning the flattened JWS body.
+ * @param {{env: Env, key: string, protectedText: string, payloadText: string}} opts
+ * @returns {Promise<string>}
+ */
+export async function signText({env, key: keyName, protectedText, payloadText}) {
+    const key = await getOrCreateKey(env.keyStore, env.subtle, keyName);
+    return await signRaw(env.subtle, key, protectedText, payloadText);
+}
+
+/**
+ * @typedef {Object} RequestOpts
+ * @property {Env} env
+ * @property {string} url
+ * @property {string} method - 'POST' for signed requests; GET/HEAD/POST for unauthenticated ones
+ * @property {Record<string, string>} [headers]
+ * @property {string} [body] - ignored for GET and HEAD
+ * @property {string | null} type - storage type for the resulting object; null/'' to send without persisting (e.g. newNonce)
+ * @property {string} parent
+ * @property {string} [name]
+ * @property {string} [key] - signing key name to persist alongside the resource
+ * @property {string} [directoryUrl] - directory whose nonce pool gets the next replay-nonce
+ * @property {(text: string, contentType: string | null) => any} [ingest]
+ * @property {(resource: any, targetUrl: string) => void} [postProcess]
+ */
+
+/**
  * @typedef {Object} SubmitOpts
  * @property {Env} env
  * @property {string} url - target POST URL (may differ from the URL inside the signed protected header — caller's choice)
@@ -233,23 +271,28 @@ export async function buildSigned({env, url, key: keyName, kid, nonce, payload})
  */
 
 /**
- * POST a signed JWS body, capture the exchange, parse the body via the type's
- * ingest, and persist on success. The captured `lastRequest`/`lastResponse`
- * are returned so callers can render them in the response panel.
- * @param {SubmitOpts} opts
+ * Send one HTTP request, signed or not: capture the exchange, harvest any
+ * Replay-Nonce, parse the body via the type's ingest, and persist on success.
+ * This is the only function that talks to the network on behalf of the UI.
+ * @param {RequestOpts} opts
  * @returns {Promise<SubmitResult>}
  */
-export async function submitSigned(opts) {
-    const {env, url, signedBody, type, parent, name = '', key: keyName} = opts;
-    const Cls = TYPE_REGISTRY[type];
+export async function submitRequest(opts) {
+    const {env, url, method, type, parent, name = '', key: keyName} = opts;
+    const reqHeaders = opts.headers || {};
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    const body = hasBody ? (opts.body || '') : '';
+    const Cls = type ? TYPE_REGISTRY[type] : undefined;
     const ingest = opts.ingest || (Cls ? Cls.ingest : defaultIngest);
     const directoryUrl = opts.directoryUrl || findDirectoryUrl(env.objectStore, parent) || parent;
     const pool = getNoncePool(env, directoryUrl);
 
-    const reqHeaders = {'Content-Type': 'application/jose+json'};
-    const lastRequest = {method: 'POST', url, headers: reqHeaders, body: signedBody};
+    const lastRequest = {method, url, headers: reqHeaders, body};
 
-    const response = await env.fetch(url, {method: 'POST', headers: reqHeaders, body: signedBody});
+    /** @type {RequestInit} */
+    const init = {method, headers: reqHeaders};
+    if (hasBody) init.body = body;
+    const response = await env.fetch(url, init);
     pool.captureFromHeaders(response.headers);
 
     const respText = await response.text();
@@ -264,7 +307,7 @@ export async function submitSigned(opts) {
 
     const targetUrl = response.headers.get('Location') || url;
     let resource = null;
-    if (response.ok) {
+    if (response.ok && type) {
         resource = ingest(respText, contentType);
         env.objectStore.put({
             url: targetUrl, type, name, parent,
@@ -274,6 +317,21 @@ export async function submitSigned(opts) {
     }
 
     return {ok: response.ok, response, targetUrl, resource, lastRequest, lastResponse};
+}
+
+/**
+ * POST a signed JWS body. Thin wrapper over `submitRequest`.
+ * @param {SubmitOpts} opts
+ * @returns {Promise<SubmitResult>}
+ */
+export function submitSigned(opts) {
+    const {signedBody, ...rest} = opts;
+    return submitRequest({
+        ...rest,
+        method: 'POST',
+        headers: {'Content-Type': 'application/jose+json'},
+        body: signedBody,
+    });
 }
 
 /**
@@ -921,4 +979,4 @@ export function fromStored(stored, env) {
 }
 
 // re-export jws helpers so consumers only need to import acme.js
-export {getOrCreateKey, protect, sign, thumbprint};
+export {getOrCreateKey, protect, sign, signRaw, thumbprint};

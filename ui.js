@@ -4,7 +4,7 @@ import {buildBrowserEnv} from "./browserEnv.js";
 import {
     getNoncePool, resetNoncePools, fromStored,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    buildSigned, submitSigned,
+    buildProtected, signText, submitRequest,
 } from "./acme.js";
 import {generateKeyAndCsr} from "./csr.js";
 
@@ -260,10 +260,12 @@ function dispatchObjectMethod(obj, method) {
     }
     if (obj instanceof AcmeChallenge && method === 'respond') {
         renderRequester({
-            title: 'Respond to Challenge',
+            title: 'Respond to challenge',
+            keepCentre: true,
             url: obj.url,
             type: obj.type,
             parent: obj.parent,
+            name: obj.stored.name,
             keyName: obj.keyName || 'key1',
             kid: obj.accountUrl || '',
             directoryUrl: obj.directoryUrl || obj.parent,
@@ -377,6 +379,61 @@ function renderNonces(url, object) {
     return list;
 }
 
+/**
+ * Centre pane for a directory's nonce pool: header, a newNonce button and the
+ * list. Leaves the right-hand panel alone so it can be redrawn after a
+ * newNonce response without hiding that response.
+ * @param {string} url - the pool's synthetic storage URL
+ */
+function renderNoncePage(url) {
+    const object = getObject(url);
+    if (!object) return;
+    const directory = getObject(object.parent);
+
+    const head = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
+    head.className = 'objHeader';
+
+    const newBtn = element('button', 'newNonce');
+    newBtn.type = 'button';
+    newBtn.className = 'method';
+    if (directory && directory.resource && directory.resource.newNonce) {
+        newBtn.onclick = () => openNewNonceRequester(directory, undefined, () => {
+            // Only redraw if the user is still looking at this pool.
+            if (document.querySelector('.noncesNav.selected')) renderNoncePage(url);
+        });
+    } else {
+        newBtn.disabled = true;
+    }
+    const row = div(newBtn);
+    row.className = 'btnRow';
+
+    document.getElementById('poker').replaceChildren(head, row, renderNonces(url, object));
+}
+
+/**
+ * Compose the directory's newNonce request. Unauthenticated and nothing to
+ * store: the Replay-Nonce header of the response lands in the pool.
+ * @param {import("./storage.js").StoredObject} directory
+ * @param {{kid: string, key: string}} [signer]
+ * @param {() => void} [afterSubmit]
+ */
+function openNewNonceRequester(directory, signer, afterSubmit) {
+    renderRequester({
+        title: 'Run newNonce',
+        keepCentre: true,
+        url: directory.resource.newNonce,
+        type: null,
+        parent: directory.url,
+        keyName: (signer && signer.key) || 'key1',
+        kid: (signer && signer.kid) || '',
+        directoryUrl: directory.url,
+        authenticated: false,
+        method: 'HEAD',
+        buildForm: () => () => '',
+        afterSubmit,
+    });
+}
+
 // View an object. Will dispatch to the correct view* function based on type
 export async function renderObject(url, object) {
     setSelectedUrl(url);
@@ -384,9 +441,7 @@ export async function renderObject(url, object) {
     const poker = document.getElementById('poker');
 
     if (object.type === 'nonces') {
-        const head = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
-        head.className = 'objHeader';
-        poker.replaceChildren(head, renderNonces(url, object));
+        renderNoncePage(url);
         hidePoster();
         return;
     }
@@ -401,17 +456,14 @@ export async function renderObject(url, object) {
     const obj = fromStored(object, env);
 
     let reloadBtn = element('button', 'Reload');
-    reloadBtn.onclick = () => reloadObjectImmediate(obj);
+    reloadBtn.type = 'button';
+    reloadBtn.onclick = () => openReloadRequester(obj);
 
-    let reloadReqBtn = element('button', 'Reload Request');
-    reloadReqBtn.onclick = () => openReloadRequester(obj);
-    if (object.type === 'directory') reloadReqBtn.disabled = true;
-
-    const reloadRow = div(reloadBtn, reloadReqBtn);
+    const reloadRow = div(reloadBtn);
     reloadRow.className = 'btnRow';
 
     if (!object.resource) {
-        let msg = element('p', 'Resource not yet fetched. Click Reload to fetch.');
+        let msg = element('p', 'Resource not yet fetched. Reload it to fetch.');
         msg.className = 'hint';
         poker.replaceChildren(header, reloadRow, msg);
         return;
@@ -447,43 +499,24 @@ function objUrl(/** @type {string} */ url) {
 }
 
 /**
- * Reload (POST-as-GET) immediately, show the exchange in #poster, stay on
- * the object view. If the nonce pool is empty, fetch a fresh nonce first so
- * the user doesn't need to click twice.
- * @param {import("./acme.js").AcmeObject} obj
- */
-async function reloadObjectImmediate(obj) {
-    if (obj instanceof AcmeDirectory) {
-        await obj.reload();
-        renderTreeview();
-        viewObject(obj.url);
-        showLastExchangeForObject(obj.url);
-        return;
-    }
-    const dirUrl = obj.directoryUrl;
-    if (dirUrl && getNoncePool(env, dirUrl).entries.length === 0) {
-        const dirStored = env.objectStore.get(dirUrl);
-        if (dirStored) await new AcmeDirectory(dirStored, env).newNonce();
-    }
-    const result = await obj.reload();
-    renderTreeview();
-    if (result.ok) viewObject(result.targetUrl);
-    showLastExchangeForObject(result.targetUrl);
-}
-
-/**
- * Open the requester pre-populated for a POST-as-GET on this object's URL.
+ * Compose a reload of this object in the right-hand panel: a signed
+ * POST-as-GET for ACME resources, a plain GET for the directory. Nothing is
+ * sent until the user presses Submit there.
  * @param {import("./acme.js").AcmeObject} obj
  */
 function openReloadRequester(obj) {
+    const isDirectory = obj instanceof AcmeDirectory;
     renderRequester({
         title: `Reload ${obj.type}`,
+        keepCentre: true,
         url: obj.url,
         type: obj.type,
         parent: obj.parent,
+        name: obj.stored.name,
         keyName: obj.keyName || 'key1',
         kid: obj.accountUrl || '',
-        directoryUrl: obj.directoryUrl || obj.parent,
+        directoryUrl: obj.directoryUrl || (isDirectory ? obj.url : obj.parent),
+        authenticated: !isDirectory,
         buildForm: () => () => '',
         postProcess: (resource, targetUrl) => obj.postReload(resource, targetUrl),
     });
@@ -499,58 +532,30 @@ function goButton(id, label, onClick) {
     return go;
 }
 
-// New Directory creates a directory directly.
-// Because it's not a POST, and not authenticated, it doesn't go through the POSTer.
+// Add Directory composes a plain GET of the directory URL. Like every other
+// request it is only sent when the user presses Submit in the composer.
 function newDirectory() {
-    let h1 = element('h1', 'Add Directory');
-
-    let f = document.createElement('form');
-
-    const name = input(f, 'name', 'Name', "Let's Encrypt Staging");
-    const urlInput = input(f, 'directory-url', 'URL', "https://acme-staging-v02.api.letsencrypt.org/directory");
-    urlInput.className = 'mono';
-
-    f.append(goButton('go-get-directory', 'Add Directory', async () => {
-        let url = urlInput.value;
-        if (url === '') {
-            url = urlInput.placeholder;
-        }
-
-        console.log(`Getting directory url ${url}`)
-        try {
-            const resp = await env.fetch(url);
-            getNoncePool(env, url).captureFromHeaders(resp.headers);
-            const directory = await resp.json();
-            env.objectStore.put({url, name: name.value, type: 'directory', parent: '', resource: directory});
-        } catch (e) {
-            console.log(`Failed to fetch directory ${url}: ${e}`);
-            let err = document.createElement('p');
-            err.innerText = e;
-            err.className = 'errorText';
-            f.appendChild(err);
-            return
-        }
-
-        renderTreeview();
-        viewObject(url);
-    }));
-
-    document.getElementById('poker').replaceChildren(h1, f);
-}
-
-/** @param {HTMLFormElement} form @param {AcmeDirectory} dirObj */
-function newNonceForm(form, dirObj) {
-    let output = document.createElement('p');
-    form.appendChild(goButton('go-get-nonce', 'Get Nonce', async () => {
-        try {
-            const nonce = await dirObj.newNonce();
-            renderTreeview();
-            output.innerText = nonce ? `Added nonce: ${nonce}` : 'No nonce returned in headers';
-        } catch (e) {
-            output.innerText = `Error: ${e}`;
-        }
-    }));
-    form.appendChild(output);
+    /** @type {HTMLInputElement} */ let name;
+    /** @type {HTMLInputElement} */ let urlInput;
+    renderRequester({
+        title: 'Add Directory',
+        url: '',
+        getUrl: () => urlInput.value,
+        type: 'directory',
+        parent: '',
+        getName: () => name.value,
+        keyName: 'key1',
+        kid: '',
+        directoryUrl: '',
+        getDirectoryUrl: () => urlInput.value,
+        authenticated: false,
+        buildForm: (f) => {
+            name = input(f, 'name', 'Name', "Let's Encrypt Staging");
+            urlInput = input(f, 'directory-url', 'URL', "https://acme-staging-v02.api.letsencrypt.org/directory");
+            urlInput.className = 'mono';
+            return () => '';
+        },
+    });
 }
 
 // New Account. RFC 8555 Section 7.3
@@ -757,12 +762,9 @@ function runFinalizeOrder(url, object) {
 function runMethod(method, directory, signer) {
     const h1 = element('h1', `Run ${method}`);
     let f = document.createElement('form');
-    const dirObj = new AcmeDirectory(directory, env);
 
     if (method === 'newNonce') {
-        newNonceForm(f, dirObj);
-        hidePoster();
-        document.getElementById('poker').replaceChildren(h1, f);
+        openNewNonceRequester(directory, signer);
         return;
     }
     if (method === 'revokeCert' || method === 'keyChange' || method === 'renewalInfo') {
@@ -845,14 +847,21 @@ function runMethod(method, directory, signer) {
  * @typedef {Object} RequesterCfg
  * @property {string} title
  * @property {string} url - initial target URL
- * @property {string} type - storage type
+ * @property {() => string} [getUrl] - when the centre form owns the URL (Add Directory)
+ * @property {string | null} type - storage type; null sends without storing a resource
  * @property {string} parent
  * @property {string} [name]
+ * @property {() => string} [getName] - when the centre form owns the name
  * @property {string} keyName
  * @property {string} kid - empty string means kid=null (embed JWK)
  * @property {string} directoryUrl
+ * @property {() => string} [getDirectoryUrl]
+ * @property {boolean} [authenticated] - initial mode; defaults to true (signed JWS)
+ * @property {string} [method] - initial method when unauthenticated; defaults to GET
+ * @property {boolean} [keepCentre] - request has no form: leave the centre pane as it is
  * @property {(form: HTMLFormElement) => () => any} buildForm
  * @property {(resource: any, targetUrl: string) => void} [postProcess]
+ * @property {() => void} [afterSubmit] - called after any response that doesn't navigate away
  */
 
 /**
@@ -899,21 +908,47 @@ function hidePoster() {
 }
 
 /**
+ * Whether the composer chooses nonces itself. Lives for this page load only:
+ * unchecking "Automatic nonce" sticks until it is re-checked or the page is
+ * reloaded, and is deliberately not persisted.
+ */
+let autoNonce = true;
+
+const BAD_NONCE = 'urn:ietf:params:acme:error:badNonce';
+
+/** @param {import("./storage.js").HttpResponseRecord} resp */
+function isBadNonce(resp) {
+    try {
+        return JSON.parse(resp.body).type === BAD_NONCE;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Open a request in the composer (right-hand panel). Every request the UI can
+ * make goes through here, and the composer's Submit button is the only thing
+ * that sends one.
+ *
+ * Edits cascade downstream and the last edit wins:
+ *   centre form -> Payload
+ *   URL / key / Key ID / nonce -> Protected Header
+ *   Payload or Protected Header (generated or hand-edited) -> Signed JWS
+ *   Signed JWS (hand-edited) -> sent as is
+ *
  * @param {RequesterCfg} cfg
  */
 function renderRequester(cfg) {
-    // ---- center pane ----
-    const h1 = element('h1', cfg.title);
+    const dirUrl = () => cfg.getDirectoryUrl ? cfg.getDirectoryUrl() : cfg.directoryUrl;
+
+    // ---- centre pane: the form only edits the payload ----
     const form = document.createElement('form');
-    const keyInput = input(form, 'keyName', 'Signing key', cfg.keyName);
-    const kidInput = input(form, 'kid', 'Key ID (Account URI)', cfg.kid);
-    kidInput.className = 'mono';
     const getMsg = cfg.buildForm(form);
+    if (!cfg.keepCentre) {
+        document.getElementById('poker').replaceChildren(element('h1', cfg.title), form);
+    }
 
-    const submitBtn = goButton('submit', 'Submit', () => doSubmit());
-    document.getElementById('poker').replaceChildren(h1, form, submitBtn);
-
-    // ---- right pane (composer) ----
+    // ---- right pane: composer ----
     const poster = document.getElementById('poster');
     poster.hidden = false;
 
@@ -923,10 +958,11 @@ function renderRequester(cfg) {
     tabBar.className = 'tabBar';
 
     const reqPane = document.createElement('div');
-    reqPane.className = 'tabPane';
+    reqPane.className = 'tabPane composer';
     const respPane = document.createElement('div');
     respPane.className = 'tabPane';
     respPane.hidden = true;
+    respPane.appendChild(hintText('Nothing sent yet.'));
 
     function activate(/** @type {'req'|'resp'} */ which) {
         reqTab.classList.toggle('active', which === 'req');
@@ -938,135 +974,347 @@ function renderRequester(cfg) {
     respTab.onclick = () => activate('resp');
     activate('req');
 
-    const nonceBanner = document.createElement('div');
-    nonceBanner.className = 'nonceMissing';
-    nonceBanner.hidden = true;
+    // Mode: signed JWS, or a plain unauthenticated request.
+    let authenticated = cfg.authenticated !== false;
+    let plainMethod = cfg.method || 'GET';
+    const authBtn = element('button', 'Authenticated');
+    authBtn.type = 'button';
+    const unauthBtn = element('button', 'Unauthenticated');
+    unauthBtn.type = 'button';
+    const modeToggle = div(authBtn, unauthBtn);
+    modeToggle.className = 'segmented';
+
+    const methodSelect = document.createElement('select');
+    methodSelect.title = 'HTTP method';
+    for (const m of ['GET', 'HEAD', 'POST']) {
+        const opt = document.createElement('option');
+        opt.value = opt.text = m;
+        methodSelect.add(opt);
+    }
+    const modeRow = div(modeToggle, methodSelect);
+    modeRow.className = 'btnRow';
 
     const urlInput = document.createElement('input');
     urlInput.type = 'text';
-    urlInput.value = cfg.url;
+    urlInput.value = cfg.getUrl ? cfg.getUrl() : cfg.url;
+
+    const keyInput = document.createElement('input');
+    keyInput.type = 'text';
+    keyInput.value = cfg.keyName;
+    const kidInput = document.createElement('input');
+    kidInput.type = 'text';
+    kidInput.value = cfg.kid;
+    kidInput.placeholder = 'empty: embed the public JWK';
+    const keyRow = div(labeled('Signing key', keyInput), labeled('Key ID (account URL)', kidInput));
+    keyRow.className = 'fieldRow';
+
+    const autoBox = document.createElement('input');
+    autoBox.type = 'checkbox';
+    autoBox.id = 'auto-nonce';
+    autoBox.checked = autoNonce;
+    const autoLabel = label('auto-nonce', 'Automatic nonce');
+    autoLabel.className = 'checkLabel';
+    const autoWrap = div(autoBox, autoLabel);
+    autoWrap.className = 'btnRow';
+    const nonceLabel = element('div', 'Nonce');
+    nonceLabel.className = 'fieldLabel';
+    const nonceHead = div(nonceLabel, autoWrap);
+    nonceHead.className = 'fieldHead';
+    const nonceInput = document.createElement('input');
+    nonceInput.type = 'text';
+    nonceInput.setAttribute('list', 'nonce-options');
+    nonceInput.placeholder = 'pick from the pool or type one';
+    const nonceOptions = document.createElement('datalist');
+    nonceOptions.id = 'nonce-options';
+    const nonceHint = hintText('');
+    const nonceField = div(nonceHead, nonceInput, nonceOptions, nonceHint);
+    nonceField.className = 'field';
+
+    const notice = document.createElement('div');
+    notice.className = 'notice';
+    notice.hidden = true;
 
     const payloadArea = document.createElement('textarea');
     const protectedArea = document.createElement('textarea');
     const signedArea = document.createElement('textarea');
+    const payloadField = labeled('Payload', payloadArea, true);
+    const protectedField = labeled('Protected Header', protectedArea, true);
+    const signedField = labeled('Signed JWS', signedArea, true);
 
-    reqPane.append(
-        nonceBanner,
-        labeled('URL', urlInput),
-        labeled('Payload', payloadArea, true),
-        labeled('Protected Header', protectedArea, true),
-        labeled('Signed JWS', signedArea, true),
+    const body = div(
+        modeRow, labeled('URL', urlInput), keyRow, nonceField, notice,
+        payloadField, protectedField, signedField,
     );
+    body.className = 'composerBody';
 
-    poster.replaceChildren(tabBar, reqPane, respPane);
+    const submitBtn = goButton('submit', 'Submit', () => doSubmit());
+    const submitHint = hintText('');
+    const footer = div(submitBtn, submitHint);
+    footer.className = 'composerFooter';
 
-    // ---- nonce + signing state ----
-    /** @type {string | null} */
-    let currentNonce = null;
-    /** @type {boolean} signed body is in sync with form state */
-    let signedFresh = false;
+    reqPane.append(body, footer);
+    poster.replaceChildren(posterHead(cfg.title), tabBar, reqPane, respPane);
 
-    function showNonceBanner() {
-        nonceBanner.replaceChildren();
-        const msg = element('span', 'No nonce available — required to sign.');
-        const fetchBtn = element('button', 'Get new nonce');
-        fetchBtn.type = 'button';
-        fetchBtn.className = 'small';
-        fetchBtn.onclick = async () => {
-            fetchBtn.disabled = true;
-            try {
-                const dirStored = env.objectStore.get(cfg.directoryUrl);
-                if (dirStored) {
-                    await new AcmeDirectory(dirStored, env).newNonce();
-                    renderTreeview();
-                }
-                await takeNonceAndRebuild();
-            } finally {
-                fetchBtn.disabled = false;
-            }
-        };
-        nonceBanner.append(msg, fetchBtn);
-        nonceBanner.hidden = false;
-        submitBtn.disabled = true;
-    }
-    function hideNonceBanner() {
-        nonceBanner.hidden = true;
-        submitBtn.disabled = false;
+    // ---- state ----
+    let busy = false;
+    let signError = '';
+    // Each async stage bumps its counter so a slow result can't overwrite a newer one.
+    let protectedSeq = 0;
+    let signSeq = 0;
+
+    function updateSubmit() {
+        let why = '';
+        if (urlInput.value === '') {
+            why = 'Needs a URL.';
+        } else if (authenticated && signedArea.value === '') {
+            why = signError || (nonceInput.value === '' ? 'Needs a nonce to sign.' : 'Nothing signed yet.');
+        }
+        submitBtn.disabled = busy || why !== '';
+        submitHint.innerText = why;
     }
 
-    async function takeNonceAndRebuild() {
-        const pool = getNoncePool(env, cfg.directoryUrl);
-        if (pool.entries.length === 0) {
-            currentNonce = null;
-            showNonceBanner();
-            payloadArea.value = '';
-            protectedArea.value = '';
-            signedArea.value = '';
+    function applyMode() {
+        authBtn.classList.toggle('active', authenticated);
+        unauthBtn.classList.toggle('active', !authenticated);
+        keyRow.hidden = nonceField.hidden = protectedField.hidden = signedField.hidden = !authenticated;
+        methodSelect.disabled = authenticated;
+        methodSelect.value = authenticated ? 'POST' : plainMethod;
+        // GET and HEAD carry no body, so there is no payload to show.
+        payloadField.hidden = methodSelect.value !== 'POST';
+        updateSubmit();
+    }
+
+    function applyNonceMode() {
+        nonceInput.readOnly = autoNonce;
+        nonceInput.placeholder = autoNonce ? '' : 'pick from the pool or type one';
+    }
+
+    function refreshNonceOptions() {
+        nonceOptions.replaceChildren();
+        for (const entry of getNoncePool(env, dirUrl()).entries) {
+            const opt = document.createElement('option');
+            opt.value = entry.nonce;
+            if (entry.timestamp) opt.label = new Date(entry.timestamp).toLocaleTimeString();
+            nonceOptions.appendChild(opt);
+        }
+    }
+
+    /** Centre form -> Payload. */
+    function syncPayloadFromForm() {
+        const msg = getMsg();
+        payloadArea.value = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
+    }
+
+    /** URL / key / Key ID / nonce -> Protected Header, then re-sign. */
+    async function regenProtected() {
+        if (!authenticated) {
+            updateSubmit();
             return;
         }
-        currentNonce = pool.take();
-        renderTreeview();
-        hideNonceBanner();
-        await rebuildSigned();
-    }
-
-    async function rebuildSigned() {
-        if (currentNonce === null) return;
-        const msg = getMsg();
-        const url = urlInput.value;
-        const kid = kidInput.value === '' ? null : kidInput.value;
-        try {
-            const {protectedData, signedBody} = await buildSigned({
-                env, url, key: keyInput.value, kid, nonce: currentNonce, payload: msg,
-            });
-            payloadArea.value = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
-            protectedArea.value = JSON.stringify(protectedData, null, 2);
-            signedArea.value = signedBody;
-            signedFresh = true;
-        } catch (e) {
-            signedArea.value = `Error signing: ${e}`;
-            signedFresh = false;
+        const seq = ++protectedSeq;
+        if (nonceInput.value === '') {
+            protectedArea.value = '';
+        } else {
+            try {
+                const prot = await buildProtected({
+                    env, url: urlInput.value, key: keyInput.value,
+                    kid: kidInput.value === '' ? null : kidInput.value,
+                    nonce: nonceInput.value,
+                });
+                if (seq !== protectedSeq) return;
+                protectedArea.value = JSON.stringify(prot, null, 2);
+            } catch (e) {
+                if (seq !== protectedSeq) return;
+                protectedArea.value = '';
+                signError = `Could not build the protected header: ${e}`;
+            }
         }
+        await resign();
     }
 
-    form.addEventListener('input', () => { rebuildSigned(); });
-    urlInput.addEventListener('input', () => { rebuildSigned(); });
+    /** Payload + Protected Header, exactly as they read now -> Signed JWS. */
+    async function resign() {
+        if (!authenticated) {
+            updateSubmit();
+            return;
+        }
+        const seq = ++signSeq;
+        if (protectedArea.value === '') {
+            signedArea.value = '';
+            updateSubmit();
+            return;
+        }
+        try {
+            const signedBody = await signText({
+                env, key: keyInput.value,
+                protectedText: protectedArea.value, payloadText: payloadArea.value,
+            });
+            if (seq !== signSeq) return;
+            signedArea.value = signedBody;
+            signError = '';
+        } catch (e) {
+            if (seq !== signSeq) return;
+            signedArea.value = '';
+            signError = `Could not sign: ${e}`;
+        }
+        updateSubmit();
+    }
+
+    /**
+     * Automatic nonce: use one from the pool, or fetch one with newNonce if
+     * the pool is empty. The nonce stays in the pool until the request is
+     * actually submitted. Manual: leave whatever the user picked or typed.
+     */
+    async function pickNonce() {
+        if (!authenticated) return;
+        refreshNonceOptions();
+        if (autoNonce) {
+            const pool = getNoncePool(env, dirUrl());
+            nonceHint.innerText = '';
+            if (pool.entries.length === 0) {
+                const dirStored = env.objectStore.get(dirUrl());
+                if (dirStored && dirStored.resource && dirStored.resource.newNonce) {
+                    nonceHint.innerText = 'Pool is empty, fetching a nonce…';
+                    try {
+                        await new AcmeDirectory(dirStored, env).newNonce();
+                        nonceHint.innerText = '';
+                    } catch (e) {
+                        nonceHint.innerText = `Could not fetch a nonce: ${e}`;
+                    }
+                    renderTreeview();
+                    refreshNonceOptions();
+                }
+            }
+            const newest = pool.entries[pool.entries.length - 1];
+            nonceInput.value = newest ? newest.nonce : '';
+            if (!newest && nonceHint.innerText === '') {
+                nonceHint.innerText = 'No nonce available for this directory.';
+            }
+        } else {
+            nonceHint.innerText = '';
+        }
+        await regenProtected();
+    }
+
+    // ---- wiring ----
+    const onFormEdit = () => {
+        syncPayloadFromForm();
+        if (cfg.getUrl && urlInput.value !== cfg.getUrl()) {
+            urlInput.value = cfg.getUrl();
+            regenProtected();
+        } else {
+            resign();
+        }
+    };
+    // 'click' covers the Add / Remove row buttons, which fire no input event.
+    for (const ev of ['input', 'change', 'click']) form.addEventListener(ev, onFormEdit);
+
+    urlInput.addEventListener('input', () => regenProtected());
+    keyInput.addEventListener('input', () => regenProtected());
+    kidInput.addEventListener('input', () => regenProtected());
+    nonceInput.addEventListener('input', () => regenProtected());
+    nonceInput.addEventListener('focus', refreshNonceOptions);
+    payloadArea.addEventListener('input', () => resign());
+    protectedArea.addEventListener('input', () => resign());
+    signedArea.addEventListener('input', updateSubmit);
+
+    autoBox.addEventListener('change', () => {
+        autoNonce = autoBox.checked;
+        applyNonceMode();
+        if (autoNonce) pickNonce();
+    });
+
+    const setMode = (/** @type {boolean} */ auth) => {
+        authenticated = auth;
+        applyMode();
+        if (auth) pickNonce();
+    };
+    authBtn.onclick = () => setMode(true);
+    unauthBtn.onclick = () => setMode(false);
+    methodSelect.addEventListener('change', () => {
+        plainMethod = methodSelect.value;
+        applyMode();
+    });
 
     async function doSubmit() {
-        if (currentNonce === null) return;
-        submitBtn.disabled = true;
+        busy = true;
+        updateSubmit();
+        notice.hidden = true;
+        const auth = authenticated;
+        const method = auth ? 'POST' : methodSelect.value;
+        const sendsBody = method === 'POST';
+        /** @type {Record<string, string>} */
+        let headers = {};
+        if (auth) headers = {'Content-Type': 'application/jose+json'};
+        else if (sendsBody) headers = {'Content-Type': 'application/json'};
+        const usedNonce = nonceInput.value;
         try {
-            const result = await submitSigned({
+            const result = await submitRequest({
                 env,
                 url: urlInput.value,
-                signedBody: signedArea.value,
+                method,
+                headers,
+                body: auth ? signedArea.value : payloadArea.value,
                 type: cfg.type,
                 parent: cfg.parent,
-                name: cfg.name || '',
-                key: keyInput.value,
-                directoryUrl: cfg.directoryUrl,
+                name: cfg.getName ? cfg.getName() : (cfg.name || ''),
+                key: cfg.type === 'directory' ? undefined : keyInput.value,
+                directoryUrl: dirUrl(),
                 postProcess: cfg.postProcess,
             });
+            // The nonce is spent whether or not the server liked the request.
+            if (auth && usedNonce !== '') getNoncePool(env, dirUrl()).delete(usedNonce);
             renderTreeview();
-            currentNonce = null; // consumed
-            if (result.ok) {
-                viewObject(result.targetUrl); // also re-renders #poster with the new exchange
+
+            if (result.ok && cfg.type) {
+                viewObject(result.targetUrl); // shows the stored exchange in #poster
+                return;
+            }
+
+            renderResponseInto(respPane, result.lastResponse);
+            if (cfg.afterSubmit) cfg.afterSubmit();
+            await pickNonce(); // ready to go again
+            if (!result.ok && auth && autoNonce && nonceInput.value !== '' && isBadNonce(result.lastResponse)) {
+                notice.innerText = 'The server rejected the nonce (badNonce). A fresh one is filled in: submit again.';
+                notice.hidden = false;
+                activate('req');
             } else {
-                renderResponseInto(respPane, result.lastResponse);
                 activate('resp');
-                // Take a fresh nonce for retry
-                await takeNonceAndRebuild();
             }
         } catch (e) {
-            respPane.replaceChildren(element('p', `Network error: ${e}`));
+            const err = element('p', `Network error: ${e}`);
+            err.className = 'errorText';
+            respPane.replaceChildren(err);
             activate('resp');
         } finally {
-            submitBtn.disabled = currentNonce === null;
+            busy = false;
+            updateSubmit();
         }
     }
 
-    // Kick off
-    takeNonceAndRebuild();
+    // Kick off: the payload is there immediately; signing follows once a nonce is.
+    syncPayloadFromForm();
+    applyNonceMode();
+    applyMode();
+    pickNonce();
+}
+
+function hintText(/** @type {string} */ text) {
+    const p = element('p', text);
+    p.className = 'hint';
+    return p;
+}
+
+/** Title row of the right-hand panel, with its close button. */
+function posterHead(/** @type {string} */ title) {
+    const closeBtn = element('button', '✕');
+    closeBtn.type = 'button';
+    closeBtn.className = 'posterClose';
+    closeBtn.title = 'Close';
+    closeBtn.onclick = hidePoster;
+    const head = div(element('h2', title), closeBtn);
+    head.className = 'posterHead';
+    return head;
 }
 
 /** Build a tab button with `.tabBtn` styling and a data-tab attribute. */
@@ -1091,7 +1339,7 @@ function labeled(name, control, grow = false) {
     lbl.className = 'fieldLabel';
     lbl.innerText = name;
     const wrapper = div(lbl, control);
-    if (grow) wrapper.className = 'grow';
+    wrapper.className = grow ? 'field grow' : 'field';
     return wrapper;
 }
 
@@ -1157,12 +1405,6 @@ function showLastExchangeForObject(/** @type {string} */ url) {
     const tabBar = div(reqTab, respTab);
     tabBar.className = 'tabBar';
 
-    const closeBtn = element('button', '✕');
-    closeBtn.className = 'posterClose';
-    closeBtn.title = 'Close';
-    closeBtn.onclick = hidePoster;
-    tabBar.appendChild(closeBtn);
-
     const reqPane = document.createElement('div');
     reqPane.className = 'tabPane';
     const respPane = document.createElement('div');
@@ -1181,7 +1423,7 @@ function showLastExchangeForObject(/** @type {string} */ url) {
     respTab.onclick = () => activate('resp');
     activate('resp'); // default to response when viewing past exchange
 
-    poster.replaceChildren(tabBar, reqPane, respPane);
+    poster.replaceChildren(posterHead('Last exchange'), tabBar, reqPane, respPane);
 }
 
 /** Walk parent chain to find the directory URL (for nonce pool lookups). */

@@ -3,6 +3,7 @@ import {
     NoncePool, NO_NONCE_SENTINEL, nonceStorageUrl, getNoncePool, resetNoncePools,
     AcmeObject, AcmeDirectory, AcmeAccount, AcmeOrder, AcmeAuthorization,
     AcmeChallenge, AcmeCertificate, fromStored, splitPemChain, parseLinkHeaders,
+    signText, submitRequest, submitSigned,
 } from "./acme.js";
 import {protect} from "./jws.js";
 
@@ -346,5 +347,115 @@ describe("jws.protect", () => {
         expect(prot.jwk.crv).toBe("P-256");
         expect(typeof prot.jwk.x).toBe("string");
         expect(typeof prot.jwk.y).toBe("string");
+    });
+});
+
+/** @param {string} s */
+function unb64url(s) {
+    return Buffer.from(s, "base64url").toString("utf8");
+}
+
+describe("signText", () => {
+    test("signs protected and payload text verbatim, valid JSON or not", async () => {
+        const env = fakeEnv();
+        const protectedText = '{"nonce": "n1",\n  not json at all';
+        const payloadText = "plain text \u00e9 \u2603";
+        const jws = JSON.parse(await signText({env, key: "k", protectedText, payloadText}));
+        expect(unb64url(jws.protected)).toBe(protectedText);
+        expect(unb64url(jws.payload)).toBe(payloadText);
+
+        const pair = await env.keyStore.get("k");
+        const ok = await env.subtle.verify(
+            {name: "ECDSA", hash: {name: "SHA-256"}}, pair.publicKey,
+            Buffer.from(jws.signature, "base64url"),
+            new TextEncoder().encode(`${jws.protected}.${jws.payload}`));
+        expect(ok).toBe(true);
+    });
+
+    test("empty payload stays empty (POST-as-GET)", async () => {
+        const env = fakeEnv();
+        const jws = JSON.parse(await signText({env, key: "k", protectedText: "{}", payloadText: ""}));
+        expect(jws.payload).toBe("");
+    });
+});
+
+describe("submitRequest", () => {
+    /**
+     * @param {import("./browserEnv.js").Env} env
+     * @param {{status?: number, headers?: Record<string, string>, body?: string}} reply
+     */
+    function stubFetch(env, reply) {
+        /** @type {Array<{url: string, init: RequestInit}>} */
+        const calls = [];
+        env.fetch = /** @type {any} */ (async (url, init) => {
+            calls.push({url, init});
+            return new Response(reply.body ?? "", {status: reply.status ?? 200, headers: reply.headers ?? {}});
+        });
+        return calls;
+    }
+
+    test("unauthenticated GET stores the resource and sends no body", async () => {
+        resetNoncePools();
+        const env = fakeEnv();
+        const calls = stubFetch(env, {
+            body: '{"newNonce":"https://ca/nonce"}',
+            headers: {"Content-Type": "application/json"},
+        });
+        const result = await submitRequest({
+            env, url: "https://ca/dir", method: "GET", body: "ignored",
+            type: "directory", parent: "", name: "CA", directoryUrl: "https://ca/dir",
+        });
+        expect(result.ok).toBe(true);
+        expect(calls[0].init.method).toBe("GET");
+        expect(calls[0].init.body).toBeUndefined();
+        const stored = env.objectStore.get("https://ca/dir");
+        expect(stored.name).toBe("CA");
+        expect(stored.resource.newNonce).toBe("https://ca/nonce");
+        expect(stored.lastRequest.body).toBe("");
+    });
+
+    test("type null captures the nonce without storing a resource", async () => {
+        resetNoncePools();
+        const env = fakeEnv();
+        stubFetch(env, {headers: {"Replay-Nonce": "fresh"}});
+        const result = await submitRequest({
+            env, url: "https://ca/nonce", method: "HEAD",
+            type: null, parent: "https://ca/dir", directoryUrl: "https://ca/dir",
+        });
+        expect(result.ok).toBe(true);
+        expect(env.objectStore.get("https://ca/nonce")).toBeUndefined();
+        expect(getNoncePool(env, "https://ca/dir").entries.map(e => e.nonce)).toEqual(["fresh"]);
+    });
+
+    test("unauthenticated POST sends the body as given", async () => {
+        resetNoncePools();
+        const env = fakeEnv();
+        const calls = stubFetch(env, {status: 400, body: '{"type":"urn:ietf:params:acme:error:malformed"}'});
+        const result = await submitRequest({
+            env, url: "https://ca/new-order", method: "POST",
+            headers: {"Content-Type": "application/json"}, body: '{"identifiers":[]}',
+            type: "order", parent: "https://ca/acct/1", directoryUrl: "https://ca/dir",
+        });
+        expect(result.ok).toBe(false);
+        expect(calls[0].init.body).toBe('{"identifiers":[]}');
+        expect(env.objectStore.get("https://ca/new-order")).toBeUndefined();
+    });
+
+    test("submitSigned is a JOSE POST through the same path", async () => {
+        resetNoncePools();
+        const env = fakeEnv();
+        const calls = stubFetch(env, {
+            status: 201, body: '{"status":"valid"}',
+            headers: {"Location": "https://ca/acct/1", "Replay-Nonce": "next"},
+        });
+        const result = await submitSigned({
+            env, url: "https://ca/new-acct", signedBody: '{"signed":true}',
+            type: "account", parent: "https://ca/dir", key: "k", directoryUrl: "https://ca/dir",
+        });
+        expect(result.targetUrl).toBe("https://ca/acct/1");
+        expect(calls[0].init.method).toBe("POST");
+        expect(calls[0].init.headers).toEqual({"Content-Type": "application/jose+json"});
+        expect(calls[0].init.body).toBe('{"signed":true}');
+        expect(env.objectStore.get("https://ca/acct/1").resource.status).toBe("valid");
     });
 });

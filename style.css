@@ -495,16 +495,95 @@ dl.fields dd {
 
 #poster .tabPane[hidden] { display: none; }
 
-#poster .tabPane > div {
+.field {
     display: flex;
     flex-direction: column;
     gap: var(--s1);
+    min-width: 0;
 }
 
 /* Textarea-bearing rows grow to share remaining vertical space. */
-#poster .tabPane > .grow {
+#poster .field.grow {
     flex: 1;
-    min-height: 6rem;
+    min-height: 9rem;
+}
+
+.posterHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+}
+
+/* Composer: the fields scroll, the Submit footer stays put. */
+#poster .tabPane.composer {
+    overflow: hidden;
+    gap: 0;
+}
+
+.composerBody {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+    padding-bottom: var(--s3);
+}
+
+.composerFooter {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    padding-top: var(--s3);
+    border-top: 1px solid var(--border);
+}
+
+.composerBody select { width: auto; }
+
+.fieldRow {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: var(--s2);
+}
+
+.fieldHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+}
+
+/* A label that reads as ordinary text, for use beside a checkbox. */
+label.checkLabel {
+    font-size: var(--fs-sm);
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--text);
+    cursor: pointer;
+}
+
+/* Two-way toggle: adjoining buttons, the active one tinted. */
+.segmented { display: inline-flex; }
+
+.segmented button { border-radius: 0; }
+
+.segmented button:first-child {
+    border-radius: var(--radius) 0 0 var(--radius);
+}
+
+.segmented button:last-child {
+    margin-left: -1px;
+    border-radius: 0 var(--radius) var(--radius) 0;
+}
+
+.segmented button.active {
+    position: relative;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: var(--accent);
+    font-weight: 600;
 }
 
 #poster .grow textarea {
@@ -557,26 +636,18 @@ button.posterClose {
     color: var(--muted);
     border: none;
     padding: 0 var(--s2);
-    margin-left: auto;
 }
 
 button.posterClose:hover { color: var(--text); }
 
-.nonceMissing {
+.notice {
     background: var(--warn-bg);
     border: 1px solid var(--warn-border);
     color: var(--warn-text);
     padding: var(--s2);
     border-radius: var(--radius);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--s2);
+    font-size: var(--fs-sm);
 }
-
-#poster .tabPane > .nonceMissing { flex-direction: row; }
-
-.nonceMissing[hidden], #poster .tabPane > .nonceMissing[hidden] { display: none; }
 
 .statusOk { color: var(--ok); font-weight: 600; }
 .statusErr { color: var(--danger); font-weight: 600; }
