@@ -26,17 +26,19 @@
 
 /**
  * @typedef {Object} GeneratedCsr
- * @property {CryptoKeyPair} keyPair - the freshly generated EC P-256 key pair
+ * @property {CryptoKeyPair} keyPair - the freshly generated key pair
  * @property {Bytes} der - DER-encoded PKCS#10 CertificationRequest
  * @property {string} base64url - `der` as unpadded base64url, ready for the ACME finalize payload
  * @property {string} pem - `der` as a PEM "CERTIFICATE REQUEST" block
  * @property {string} privateKeyPem - the private key as a PKCS#8 PEM "PRIVATE KEY" block
  */
 
+import {generateKeyPair, keyTypeOf} from "./keys.js";
+
 // OIDs we encode by hand. The key's own algorithm identifiers come from the
-// SubjectPublicKeyInfo that WebCrypto exports, so they're not listed here.
+// SubjectPublicKeyInfo that WebCrypto exports, and the signatureAlgorithm OID
+// comes from the key's type (keys.js), so neither is listed here.
 const OID = {
-    ecdsaWithSHA256: "1.2.840.10045.4.3.2", // signatureAlgorithm
     extensionRequest: "1.2.840.113549.1.9.14", // PKCS#9 extensionRequest attribute
     subjectAltName: "2.5.29.17",
 };
@@ -277,37 +279,38 @@ function ecdsaRawToDer(raw) {
 /**
  * Build a DER-encoded PKCS#10 CertificationRequest from an existing key pair.
  * @param {SubtleCrypto} subtle
- * @param {CryptoKeyPair} keyPair - an ECDSA P-256 key pair with a usable private key
+ * @param {CryptoKeyPair} keyPair - any key type keys.js knows, with a usable private key
  * @param {CsrIdentifier[]} identifiers
  * @returns {Promise<Bytes>}
  */
 export async function buildCsrDer(subtle, keyPair, identifiers) {
+    const type = keyTypeOf(keyPair.privateKey);
     const spki = new Uint8Array(await subtle.exportKey("spki", keyPair.publicKey));
     const cri = certificationRequestInfo(spki, identifiers);
 
-    const rawSig = new Uint8Array(
-        await subtle.sign({name: "ECDSA", hash: {name: "SHA-256"}}, keyPair.privateKey, cri),
-    );
-    const signatureAlgorithm = sequence([encodeOid(OID.ecdsaWithSHA256)]);
-    // BIT STRING: a leading 0x00 "unused bits" octet, then the DER signature.
-    const signature = tlv(0x03, concat([Uint8Array.of(0x00), ecdsaRawToDer(rawSig)]));
+    const rawSig = new Uint8Array(await subtle.sign(type.sign, keyPair.privateKey, cri));
+    // RSA's AlgorithmIdentifier carries explicit NULL parameters; the others have none.
+    const signatureAlgorithm = sequence(
+        type.csrSigNull ? [encodeOid(type.csrSigOid), tlv(0x05, new Uint8Array(0))] : [encodeOid(type.csrSigOid)]);
+    // ECDSA signatures need DER wrapping; RSA, Ed25519 and ML-DSA go in as they are.
+    const sigBytes = type.ecdsa ? ecdsaRawToDer(rawSig) : rawSig;
+    // BIT STRING: a leading 0x00 "unused bits" octet, then the signature.
+    const signature = tlv(0x03, concat([Uint8Array.of(0x00), sigBytes]));
 
     return sequence([cri, signatureAlgorithm, signature]);
 }
 
 /**
- * Generate a fresh ECDSA P-256 key pair and a CSR covering `identifiers`,
- * returning the key, the CSR in several encodings, and the private key as PEM.
+ * Generate a fresh key pair (ECDSA P-256 unless told otherwise) and a CSR
+ * covering `identifiers`, returning the key, the CSR in several encodings, and
+ * the private key as PEM.
  * @param {SubtleCrypto} subtle
  * @param {CsrIdentifier[]} identifiers
+ * @param {string} [typeId] - a keys.js key type id
  * @returns {Promise<GeneratedCsr>}
  */
-export async function generateKeyAndCsr(subtle, identifiers) {
-    const keyPair = await subtle.generateKey(
-        {name: "ECDSA", namedCurve: "P-256"},
-        true,
-        ["sign", "verify"],
-    );
+export async function generateKeyAndCsr(subtle, identifiers, typeId) {
+    const keyPair = await generateKeyPair(subtle, typeId);
     const der = await buildCsrDer(subtle, keyPair, identifiers);
     const pkcs8 = new Uint8Array(await subtle.exportKey("pkcs8", keyPair.privateKey));
     return {

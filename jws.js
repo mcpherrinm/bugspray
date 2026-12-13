@@ -1,7 +1,11 @@
+import {generateKeyPair, jwkThumbprint, keyTypeOf, publicJwk} from "./keys.js";
+
 /**
  * @typedef {Object} KeyStore
  * @property {(name: string) => Promise<CryptoKeyPair | null>} get
  * @property {(name: string, pair: CryptoKeyPair) => Promise<void>} put
+ * @property {() => string[]} list - names of every stored key
+ * @property {(name: string) => void} delete
  */
 
 /**
@@ -38,26 +42,22 @@ function b64array(array) {
  * @param {KeyStore} keyStore
  * @param {SubtleCrypto} subtle
  * @param {string} name
+ * @param {string} [typeId] - key type to create if the key doesn't exist yet
  * @returns {Promise<CryptoKeyPair>}
  */
-async function getOrCreateKey(keyStore, subtle, name) {
+async function getOrCreateKey(keyStore, subtle, name, typeId) {
     const existing = await keyStore.get(name);
     if (existing !== null) {
         return existing;
     }
 
-    const newPair = await subtle.generateKey(
-        {name: "ECDSA", namedCurve: "P-256"},
-        true,
-        ['sign', 'verify']
-    );
-
+    const newPair = await generateKeyPair(subtle, typeId);
     await keyStore.put(name, newPair);
     return newPair;
 }
 
 /**
- * Build the protected part of a JWS.
+ * Build the protected part of a JWS. `alg` follows from the key's type.
  * If kid is null, a jwk field will be added (used for newAccount and certificate-key revokeCert).
  * @param {SubtleCrypto} subtle
  * @param {CryptoKeyPair} key
@@ -71,17 +71,11 @@ async function protect(subtle, key, kid, nonce, url) {
     const prot = {
         nonce: nonce,
         url: url,
-        alg: "ES256",
+        alg: keyTypeOf(key.privateKey).jwsAlg,
     };
 
     if (kid === null) {
-        const jwk = await subtle.exportKey("jwk", key.publicKey);
-        prot.jwk = {
-            kty: jwk.kty,
-            crv: jwk.crv,
-            x: jwk.x,
-            y: jwk.y,
-        };
+        prot.jwk = await publicJwk(subtle, key.publicKey);
     } else {
         prot.kid = kid;
     }
@@ -99,18 +93,28 @@ async function protect(subtle, key, kid, nonce, url) {
  * @returns {Promise<string>}
  */
 async function sign(subtle, key, prot, payload) {
-    const encodedProtected = b64(JSON.stringify(prot));
-    let encodedPayload;
-    if (payload === "") {
-        encodedPayload = "";
-    } else {
-        encodedPayload = b64(JSON.stringify(payload));
-    }
+    return signRaw(subtle, key, JSON.stringify(prot), payload === "" ? "" : JSON.stringify(payload));
+}
+
+/**
+ * Sign the protected header and payload exactly as given, byte for byte.
+ * Neither has to be valid JSON: this is what lets a caller hand-edit either
+ * part and still get a correctly signed (if deliberately malformed) JWS.
+ * @param {SubtleCrypto} subtle
+ * @param {CryptoKeyPair} key
+ * @param {string} protectedText
+ * @param {string} payloadText - "" for an empty payload (POST-as-GET)
+ * @returns {Promise<string>}
+ */
+async function signRaw(subtle, key, protectedText, payloadText) {
+    const encoder = new TextEncoder();
+    const encodedProtected = b64array(encoder.encode(protectedText));
+    const encodedPayload = b64array(encoder.encode(payloadText));
 
     const sig = await subtle.sign(
-        {name: "ECDSA", hash: {name: "SHA-256"}},
+        keyTypeOf(key.privateKey).sign,
         key.privateKey,
-        new TextEncoder().encode(encodedProtected + "." + encodedPayload)
+        encoder.encode(encodedProtected + "." + encodedPayload)
     );
 
     return JSON.stringify({
@@ -121,15 +125,13 @@ async function sign(subtle, key, prot, payload) {
 }
 
 /**
+ * RFC 7638 thumbprint of the key's public half.
  * @param {SubtleCrypto} subtle
  * @param {CryptoKeyPair} key
  * @returns {Promise<string>}
  */
-async function thumbprint(subtle, key) {
-    const jwk = await subtle.exportKey("jwk", key.publicKey);
-    const input = JSON.stringify({crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y});
-    const hash = await subtle.digest("SHA-256", new TextEncoder().encode(input));
-    return b64array(hash);
+function thumbprint(subtle, key) {
+    return jwkThumbprint(subtle, key.publicKey);
 }
 
-export {getOrCreateKey, protect, sign, thumbprint};
+export {getOrCreateKey, protect, sign, signRaw, thumbprint};

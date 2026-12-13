@@ -26,6 +26,7 @@
  * @property {string} parent
  * @property {any} resource - JSON-serializable response payload. Per-type classes own the shape.
  * @property {string} [key] - Name of the signing key in the KeyStore.
+ * @property {string} [csrKey] - Orders only: name of the key that signed the CSR sent to finalize.
  * @property {HttpRequestRecord} [lastRequest]
  * @property {HttpResponseRecord} [lastResponse]
  */
@@ -35,6 +36,7 @@
  * @property {(url: string) => StoredObject | undefined} get
  * @property {() => Iterable<[string, StoredObject]>} list
  * @property {(obj: StoredObject) => void} put
+ * @property {(url: string) => void} delete - removes just this entry; see `deleteObjectTree` in acme.js for cascading
  * @property {() => void} clear
  */
 
@@ -115,6 +117,10 @@ function createObjectStore() {
         list: () => listObjects(),
         put: (obj) => {
             Storage.set(obj.url, obj);
+            window.localStorage.setItem("bugspray", JSON.stringify(Object.fromEntries(Storage)));
+        },
+        delete: (url) => {
+            Storage.delete(url);
             window.localStorage.setItem("bugspray", JSON.stringify(Object.fromEntries(Storage)));
         },
         clear: clearStorage,

@@ -1,4 +1,5 @@
 import {createObjectStore} from "./storage.js";
+import {deserializeKeyPair, serializeKeyPair} from "./keys.js";
 
 /**
  * @typedef {Object} Env
@@ -15,24 +16,30 @@ import {createObjectStore} from "./storage.js";
 export function buildBrowserEnv() {
     const subtle = window.crypto.subtle;
 
+    const KEY_PREFIX = 'bugspray|key|';
+
     /** @type {import("./jws.js").KeyStore} */
     const keyStore = {
         async get(name) {
-            const stored = window.localStorage.getItem(`bugspray|key|${name}`);
+            const stored = window.localStorage.getItem(KEY_PREFIX + name);
             if (stored === null) return null;
-            const data = JSON.parse(stored);
-            const privateKey = await subtle.importKey(
-                "jwk", data.private, {name: "ECDSA", namedCurve: "P-256"}, true, ['sign']);
-            const publicKey = await subtle.importKey(
-                "jwk", data.public, {name: "ECDSA", namedCurve: "P-256"}, true, ['verify']);
-            return {privateKey, publicKey};
+            return await deserializeKeyPair(subtle, JSON.parse(stored));
         },
         async put(name, pair) {
-            const data = JSON.stringify({
-                private: await subtle.exportKey("jwk", pair.privateKey),
-                public: await subtle.exportKey("jwk", pair.publicKey),
-            });
-            window.localStorage.setItem(`bugspray|key|${name}`, data);
+            const data = JSON.stringify(await serializeKeyPair(subtle, pair));
+            window.localStorage.setItem(KEY_PREFIX + name, data);
+        },
+        list() {
+            /** @type {string[]} */
+            const names = [];
+            for (let i = 0; i < window.localStorage.length; i++) {
+                const k = window.localStorage.key(i);
+                if (k && k.startsWith(KEY_PREFIX)) names.push(k.slice(KEY_PREFIX.length));
+            }
+            return names.sort((x, y) => x.localeCompare(y, undefined, {numeric: true}));
+        },
+        delete(name) {
+            window.localStorage.removeItem(KEY_PREFIX + name);
         },
     };
 
