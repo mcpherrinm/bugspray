@@ -55,8 +55,43 @@ function copiable(value) {
     e.type = 'text';
     e.readOnly = true;
     e.value = value;
-    e.className = 'copiable';
+    e.className = 'copiable mono';
     return e;
+}
+
+/** A titled block: h2 followed by its content, evenly spaced. */
+function section(title, ...nodes) {
+    const s = div(element('h2', title), ...nodes);
+    s.className = 'section';
+    return s;
+}
+
+/**
+ * Two-column label/value grid. Values may be strings or DOM nodes.
+ * @param {Array<[string, string | Node]>} rows
+ */
+function fieldList(rows) {
+    const dl = document.createElement('dl');
+    dl.className = 'fields';
+    for (const [k, v] of rows) {
+        const dd = document.createElement('dd');
+        dd.append(v);
+        dl.append(element('dt', k), dd);
+    }
+    return dl;
+}
+
+/** Navigation rendered as a link-styled button. */
+function linkButton(text, onClick) {
+    const b = element('button', text);
+    b.type = 'button';
+    b.className = 'linkBtn';
+    b.onclick = onClick;
+    return b;
+}
+
+function capitalize(/** @type {string} */ s) {
+    return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 function label(id, text) {
@@ -103,7 +138,7 @@ function select(form, id, labelText, options) {
 function multi(form, id, name, createRow) {
     let multiList = document.createElement("ul");
     multiList.id = id;
-    multiList.style.listStyle = 'none';
+    multiList.className = 'multi-list';
 
     let rows = [];
 
@@ -117,7 +152,7 @@ function multi(form, id, name, createRow) {
 
         const removeButton = element('button', 'Remove');
         removeButton.type = 'button';
-        removeButton.className = 'multi-remove';
+        removeButton.className = 'multi-remove danger';
         removeButton.onclick = () => {
             multiList.removeChild(li);
             rows = rows.filter(r => r.li !== li);
@@ -134,7 +169,9 @@ function multi(form, id, name, createRow) {
     addButton.className = 'multi-add';
     addButton.onclick = addRow;
 
-    const container = div(element('p', name), multiList, addButton);
+    const heading = element('p', name);
+    heading.className = 'fieldLabel';
+    const container = div(heading, multiList, addButton);
     container.className = "inputWrapper";
     form.appendChild(container);
 
@@ -171,29 +208,23 @@ function viewObject(url) {
  */
 function renderGeneric(obj) {
     const d = div();
-    for (const [k, v] of obj.displayFields()) {
-        d.appendChild(element('p', `${k}: ${v}`));
+    d.className = 'stack';
+    const fields = obj.displayFields();
+    if (fields.length > 0) {
+        d.appendChild(fieldList(fields));
     }
     const kids = obj.children();
     if (kids.length > 0) {
-        d.appendChild(element('h2', 'Children'));
-        const list = document.createElement('ul');
-        for (const ch of kids) {
-            const li = document.createElement('li');
-            const btn = element('button', `${ch.label} - ${ch.url}`);
-            btn.onclick = () => viewObject(ch.url);
-            li.appendChild(btn);
-            list.appendChild(li);
-        }
-        d.appendChild(list);
+        d.appendChild(section('Children', fieldList(kids.map(
+            ch => [ch.label, linkButton(ch.url, () => viewObject(ch.url))]))));
     }
     const methods = obj.methodNames();
     if (methods.length > 0) {
-        const methodsDiv = div(element('h2', 'Methods'));
         const row = div();
-        row.className = 'row';
+        row.className = 'btnRow';
         for (const m of methods) {
             const btn = element('button', m);
+            btn.type = 'button';
             btn.className = 'method';
             if (obj.methodEnabled(m)) {
                 btn.onclick = () => dispatchObjectMethod(obj, m);
@@ -202,8 +233,7 @@ function renderGeneric(obj) {
             }
             row.appendChild(btn);
         }
-        methodsDiv.appendChild(row);
-        d.appendChild(methodsDiv);
+        d.appendChild(section('Methods', row));
     }
     return d;
 }
@@ -251,11 +281,16 @@ async function renderChallenge(ch) {
     const d = renderGeneric(ch);
     const items = await ch.instructions();
     if (items.length > 0) {
-        d.appendChild(element('h2', 'Instructions'));
+        const sec = section('Instructions');
         for (const item of items) {
-            if (item.text !== undefined) d.appendChild(element('p', item.text));
-            if (item.copiable !== undefined) d.appendChild(copiable(item.copiable));
+            if (item.text !== undefined) {
+                const p = element('p', item.text);
+                p.className = 'hint';
+                sec.appendChild(p);
+            }
+            if (item.copiable !== undefined) sec.appendChild(copiable(item.copiable));
         }
+        d.appendChild(sec);
     }
     return d;
 }
@@ -267,25 +302,23 @@ async function renderChallenge(ch) {
  */
 function renderCertificateBody(cert) {
     const d = div();
+    d.className = 'stack';
 
-    d.appendChild(element('h2', 'PEM'));
     const pemArea = document.createElement('textarea');
     pemArea.className = 'rawObject';
     pemArea.value = cert.resource?.pem ?? '';
-    d.appendChild(pemArea);
+    d.appendChild(section('PEM', pemArea));
 
     const alts = cert.alternateLinks();
     if (alts.length > 0) {
-        d.appendChild(element('h2', 'Alternate Chains'));
         const list = document.createElement('ul');
+        list.className = 'linkList';
         for (const altUrl of alts) {
             const li = document.createElement('li');
-            const btn = element('button', altUrl);
-            btn.onclick = () => openAlternateChain(cert, altUrl);
-            li.appendChild(btn);
+            li.appendChild(linkButton(altUrl, () => openAlternateChain(cert, altUrl)));
             list.appendChild(li);
         }
-        d.appendChild(list);
+        d.appendChild(section('Alternate Chains', list));
     }
 
     return d;
@@ -312,7 +345,11 @@ function openAlternateChain(cert, altUrl) {
 function renderNonces(url, object) {
     const directoryUrl = object.parent;
     const pool = getNoncePool(env, directoryUrl);
-    let d = div(element('h2', 'Nonces in Pool'));
+    if (pool.entries.length === 0) {
+        const empty = element('p', 'No nonces in the pool. Use newNonce on the directory to fetch one.');
+        empty.className = 'hint';
+        return empty;
+    }
     let list = document.createElement('ul');
     list.className = 'nonceList';
     pool.entries.forEach((item) => {
@@ -320,13 +357,13 @@ function renderNonces(url, object) {
         li.className = 'nonceRow';
 
         let nonceText = element('span', item.nonce);
-        nonceText.className = 'nonceValue';
+        nonceText.className = 'nonceValue mono';
 
         let timeText = element('span', item.timestamp ? new Date(item.timestamp).toLocaleString() : 'unknown time');
         timeText.className = 'nonceTime';
 
         let del = element('button', '✕');
-        del.className = 'nonceDelete';
+        del.className = 'nonceDelete danger small';
         del.title = 'Delete nonce';
         del.onclick = () => {
             pool.delete(item.nonce);
@@ -337,21 +374,29 @@ function renderNonces(url, object) {
         li.append(nonceText, timeText, del);
         list.appendChild(li);
     });
-    d.appendChild(list);
-    return d;
+    return list;
 }
 
 // View an object. Will dispatch to the correct view* function based on type
 export async function renderObject(url, object) {
     setSelectedUrl(url);
     renderTreeview();
-    let text = `${object.type}`
+    const poker = document.getElementById('poker');
+
+    if (object.type === 'nonces') {
+        const head = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
+        head.className = 'objHeader';
+        poker.replaceChildren(head, renderNonces(url, object));
+        hidePoster();
+        return;
+    }
+
+    let text = capitalize(object.type);
     if (object.name !== '') {
         text = `${object.name} ${text}`
     }
-    let h1 = element('h1', text)
-
-    let resourceURL = element('pre', url)
+    const header = div(element('h1', text), objUrl(url));
+    header.className = 'objHeader';
 
     const obj = fromStored(object, env);
 
@@ -363,18 +408,16 @@ export async function renderObject(url, object) {
     if (object.type === 'directory') reloadReqBtn.disabled = true;
 
     const reloadRow = div(reloadBtn, reloadReqBtn);
+    reloadRow.className = 'btnRow';
 
     if (!object.resource) {
         let msg = element('p', 'Resource not yet fetched. Click Reload to fetch.');
-        document.getElementById('poker').replaceChildren(h1, div(resourceURL, reloadRow), msg);
+        msg.className = 'hint';
+        poker.replaceChildren(header, reloadRow, msg);
         return;
     }
 
     let resource;
-    if (object.type === 'nonces') {
-        document.getElementById('poker').replaceChildren(renderNonces(url, object));
-        return;
-    }
     if (obj instanceof AcmeChallenge) {
         resource = await renderChallenge(obj);
     } else {
@@ -385,16 +428,22 @@ export async function renderObject(url, object) {
     if (obj instanceof AcmeCertificate) {
         rawBlock = renderCertificateBody(obj);
     } else {
-        const rawH2 = element('h2', 'Resource JSON');
         const raw = document.createElement('textarea');
         raw.className = 'rawObject';
         raw.value = JSON.stringify(object.resource, null, 2);
-        rawBlock = div(rawH2, raw);
+        rawBlock = section('Resource JSON', raw);
     }
 
-    document.getElementById('poker').replaceChildren(h1, div(resourceURL, reloadRow), resource, rawBlock);
+    poker.replaceChildren(header, reloadRow, resource, rawBlock);
 
     showLastExchangeForObject(url);
+}
+
+/** The object's URL, shown under the page title. */
+function objUrl(/** @type {string} */ url) {
+    const e = element('pre', url);
+    e.className = 'objUrl';
+    return e;
 }
 
 /**
@@ -459,6 +508,7 @@ function newDirectory() {
 
     const name = input(f, 'name', 'Name', "Let's Encrypt Staging");
     const urlInput = input(f, 'directory-url', 'URL', "https://acme-staging-v02.api.letsencrypt.org/directory");
+    urlInput.className = 'mono';
 
     f.append(goButton('go-get-directory', 'Add Directory', async () => {
         let url = urlInput.value;
@@ -476,6 +526,7 @@ function newDirectory() {
             console.log(`Failed to fetch directory ${url}: ${e}`);
             let err = document.createElement('p');
             err.innerText = e;
+            err.className = 'errorText';
             f.appendChild(err);
             return
         }
@@ -556,10 +607,7 @@ function newOrderForm(f, directory) {
         val.placeholder = 'example.com';
 
         const elt = div(type, val);
-        elt.style.display = 'flex';
-        elt.style.flex = '1';
-        elt.style.gap = '0.5rem';
-        elt.style.alignItems = 'center';
+        elt.className = 'multi-fields';
 
         return {
             elt,
@@ -658,16 +706,16 @@ function runFinalizeOrder(url, object) {
             const genStatus = element('p', identifiers.length
                 ? `Will cover: ${identifiers.map(i => `${i.type}:${i.value}`).join(', ')}`
                 : 'This order has no identifiers to put in a CSR.');
-            genStatus.className = 'genStatus';
+            genStatus.className = 'genStatus hint';
             if (identifiers.length === 0) genBtn.disabled = true;
 
             const keyOut = document.createElement('textarea');
             keyOut.className = 'rawObject';
             keyOut.readOnly = true;
-            const keyOutWrap = div(
-                element('h3', '⚠️ Generated private key — save it now, it is not stored'),
-                keyOut,
-            );
+            const keyWarning = element('h3', '⚠️ Generated private key — save it now, it is not stored');
+            keyWarning.className = 'warnText';
+            const keyOutWrap = div(keyWarning, keyOut);
+            keyOutWrap.className = 'section';
             keyOutWrap.hidden = true;
 
             genBtn.onclick = async () => {
@@ -688,12 +736,15 @@ function runFinalizeOrder(url, object) {
                 }
             };
 
-            f.appendChild(div(
-                label('csr-input', 'CSR (PEM or Base64url-encoded DER):'),
+            const genRow = div(genBtn, genStatus);
+            genRow.className = 'btnRow';
+            const csrWrap = div(
+                label('csr-input', 'CSR (PEM or Base64url-encoded DER)'),
                 csrInput,
-                div(genBtn, genStatus),
-                keyOutWrap,
-            ));
+                genRow,
+            );
+            csrWrap.className = 'inputWrapper';
+            f.append(csrWrap, keyOutWrap);
             return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
         },
         postProcess: (resource, targetUrl) => {
@@ -856,6 +907,7 @@ function renderRequester(cfg) {
     const form = document.createElement('form');
     const keyInput = input(form, 'keyName', 'Signing key', cfg.keyName);
     const kidInput = input(form, 'kid', 'Key ID (Account URI)', cfg.kid);
+    kidInput.className = 'mono';
     const getMsg = cfg.buildForm(form);
 
     const submitBtn = goButton('submit', 'Submit', () => doSubmit());
@@ -919,6 +971,7 @@ function renderRequester(cfg) {
         const msg = element('span', 'No nonce available — required to sign.');
         const fetchBtn = element('button', 'Get new nonce');
         fetchBtn.type = 'button';
+        fetchBtn.className = 'small';
         fetchBtn.onclick = async () => {
             fetchBtn.disabled = true;
             try {

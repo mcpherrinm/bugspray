@@ -775,7 +775,7 @@ export class AcmeDirectory extends AcmeObject {
         const fields = [];
         const meta = this.resource?.meta || {};
         for (const [k, v] of Object.entries(meta)) {
-            fields.push([k, JSON.stringify(v, null, 2)]);
+            fields.push([k, typeof v === 'string' ? v : JSON.stringify(v, null, 2)]);
         }
         return fields;
     }

@@ -28,7 +28,8 @@ export function renderTreeview() {
 
         let label = document.createElement('span');
         label.className = 'label';
-        label.innerText = object.name !== '' ? object.name : url;
+        label.innerText = object.name !== '' ? object.name : shortLabel(url);
+        label.title = url;
         child.appendChild(label);
 
         const list = document.createElement('ul');
@@ -66,4 +67,18 @@ export function renderTreeview() {
     }
 
     document.getElementById('treeview').replaceChildren(root);
+}
+
+/**
+ * Unnamed objects are identified by URL; the last path segment is enough to
+ * tell siblings apart (the full URL is in the tooltip and on the page).
+ * @param {string} url
+ */
+function shortLabel(url) {
+    try {
+        const segments = new URL(url).pathname.split('/').filter(Boolean);
+        return segments.length > 0 ? segments[segments.length - 1] : url;
+    } catch {
+        return url;
+    }
 }
