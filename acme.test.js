@@ -25,6 +25,8 @@ function fakeEnv() {
         keyStore: {
             async get(name) { return keys.get(name) ?? null; },
             async put(name, pair) { keys.set(name, pair); },
+            list: () => [...keys.keys()],
+            delete: (name) => { keys.delete(name); },
         },
         fetch: globalThis.fetch.bind(globalThis),
         subtle: globalThis.crypto.subtle,

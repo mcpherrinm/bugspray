@@ -1,4 +1,5 @@
 import {readFileSync, writeFileSync, existsSync} from "node:fs";
+import {deserializeKeyPair, serializeKeyPair} from "./keys.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -58,17 +59,17 @@ export function buildNodeEnv({statePath}) {
         async get(name) {
             const stored = state.keys[name];
             if (!stored) return null;
-            const privateKey = await subtle.importKey(
-                "jwk", stored.private, {name: "ECDSA", namedCurve: "P-256"}, true, ['sign']);
-            const publicKey = await subtle.importKey(
-                "jwk", stored.public, {name: "ECDSA", namedCurve: "P-256"}, true, ['verify']);
-            return {privateKey, publicKey};
+            return await deserializeKeyPair(subtle, stored);
         },
         async put(name, pair) {
-            state.keys[name] = {
-                private: await subtle.exportKey("jwk", pair.privateKey),
-                public: await subtle.exportKey("jwk", pair.publicKey),
-            };
+            state.keys[name] = await serializeKeyPair(subtle, pair);
+            saveState(statePath, state);
+        },
+        list() {
+            return Object.keys(state.keys).sort();
+        },
+        delete(name) {
+            delete state.keys[name];
             saveState(statePath, state);
         },
     };

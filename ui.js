@@ -6,7 +6,10 @@ import {
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
     buildProtected, signText, submitRequest,
 } from "./acme.js";
-import {generateKeyAndCsr} from "./csr.js";
+import {buildCsrDer, derToPem} from "./csr.js";
+import {
+    supportedKeyTypes, generateKeyPair, importKeyPair, describeKeyPair, keyTypeOf, DEFAULT_KEY_TYPE,
+} from "./keys.js";
 
 const env = buildBrowserEnv();
 
@@ -209,7 +212,14 @@ function viewObject(url) {
 function renderGeneric(obj) {
     const d = div();
     d.className = 'stack';
-    const fields = obj.displayFields();
+    /** @type {Array<[string, string | Node]>} */
+    const fields = [...obj.displayFields()];
+    if (obj.type === 'account' && obj.stored.key) {
+        fields.push(['account key', keyLink(obj.stored.key)]);
+    }
+    if (obj.stored.csrKey) {
+        fields.push(['certificate key', keyLink(obj.stored.csrKey)]);
+    }
     if (fields.length > 0) {
         d.appendChild(fieldList(fields));
     }
@@ -266,7 +276,7 @@ function dispatchObjectMethod(obj, method) {
             type: obj.type,
             parent: obj.parent,
             name: obj.stored.name,
-            keyName: obj.keyName || 'key1',
+            keyName: obj.keyName || '',
             kid: obj.accountUrl || '',
             directoryUrl: obj.directoryUrl || obj.parent,
             buildForm: () => () => ({}),
@@ -424,7 +434,7 @@ function openNewNonceRequester(directory, signer, afterSubmit) {
         url: directory.resource.newNonce,
         type: null,
         parent: directory.url,
-        keyName: (signer && signer.key) || 'key1',
+        keyName: (signer && signer.key) || '',
         kid: (signer && signer.kid) || '',
         directoryUrl: directory.url,
         authenticated: false,
@@ -513,7 +523,7 @@ function openReloadRequester(obj) {
         type: obj.type,
         parent: obj.parent,
         name: obj.stored.name,
-        keyName: obj.keyName || 'key1',
+        keyName: obj.keyName || '',
         kid: obj.accountUrl || '',
         directoryUrl: obj.directoryUrl || (isDirectory ? obj.url : obj.parent),
         authenticated: !isDirectory,
@@ -544,7 +554,7 @@ function newDirectory() {
         type: 'directory',
         parent: '',
         getName: () => name.value,
-        keyName: 'key1',
+        keyName: '',
         kid: '',
         directoryUrl: '',
         getDirectoryUrl: () => urlInput.value,
@@ -559,7 +569,59 @@ function newDirectory() {
 }
 
 // New Account. RFC 8555 Section 7.3
-function newAccountForm(f, directory) {
+function newAccountForm(f, directory, ctx) {
+    // Account key: an existing stored key, or a new one. Mirrors the composer's
+    // "Signing key" dropdown; the two are kept in step.
+    const NEW_KEY = '\u0000new';
+    const keySel = document.createElement('select');
+    keySel.id = 'account-key';
+    const gen = newKeyFields('key');
+    const genBtn = element('button', 'Generate key');
+    genBtn.type = 'button';
+    const genStatus = hintText('');
+    const fillKeyOptions = (/** @type {string} */ selected) => {
+        keySel.replaceChildren();
+        const fresh = document.createElement('option');
+        fresh.value = NEW_KEY;
+        fresh.text = 'New key…';
+        keySel.add(fresh);
+        for (const name of env.keyStore.list()) {
+            const opt = document.createElement('option');
+            opt.value = opt.text = name;
+            keySel.add(opt);
+        }
+        keySel.value = selected;
+        if (keySel.value !== selected) keySel.value = NEW_KEY;
+        gen.elt.hidden = genBtn.hidden = keySel.value !== NEW_KEY;
+    };
+    fillKeyOptions(NEW_KEY);
+    keySel.addEventListener('change', () => {
+        fillKeyOptions(keySel.value);
+        ctx.setKey(keySel.value === NEW_KEY ? '' : keySel.value);
+    });
+    // Picking a key in the composer shows here too.
+    ctx.onKeyChange = (name) => fillKeyOptions(name === '' ? NEW_KEY : name);
+
+    genBtn.onclick = async () => {
+        genBtn.disabled = true;
+        try {
+            const name = await gen.create();
+            gen.reset();
+            fillKeyOptions(name);
+            ctx.setKey(name);
+            genStatus.innerText = '';
+        } catch (e) {
+            genStatus.innerText = `${e.message || e}`;
+        } finally {
+            genBtn.disabled = false;
+        }
+    };
+    const genRow = div(keySel, gen.elt, genBtn);
+    genRow.className = 'multi-row';
+    const keyWrap = div(label('account-key', 'Account key'), genRow, genStatus);
+    keyWrap.className = 'inputWrapper';
+    f.appendChild(keyWrap);
+
     const contact = multi(f, 'contact', 'Contacts (optional)', () => {
         const i = document.createElement('input');
         i.type = 'text';
@@ -685,76 +747,100 @@ function renewalInfo(f, url) {
 
 function runFinalizeOrder(url, object) {
     const kid = findAccountUrl(url);
+    const NEW_KEY = '\u0000new';
+    /** Name of the stored key that signed the CSR now in the form, if we made it. */
+    let csrKeyName = null;
+
     renderRequester({
         title: 'Run finalize',
         url: object.resource.finalize,
         type: 'order',
         parent: object.parent,
-        keyName: object.key || 'key1',
+        keyName: object.key || '',
         kid,
         directoryUrl: findDirectoryUrl(url),
         buildForm: (f) => {
             /** @type {Array<{type: string, value: string}>} */
             const identifiers = (object.resource && object.resource.identifiers) || [];
 
+            // Certificate key: an existing stored key, or a new one.
+            const keySel = document.createElement('select');
+            keySel.id = 'csr-key';
+            const gen = newKeyFields('cert');
+            const fillKeyOptions = (/** @type {string} */ selected) => {
+                keySel.replaceChildren();
+                const fresh = document.createElement('option');
+                fresh.value = NEW_KEY;
+                fresh.text = 'New key…';
+                keySel.add(fresh);
+                for (const name of env.keyStore.list()) {
+                    const opt = document.createElement('option');
+                    opt.value = name;
+                    opt.text = name === object.key ? `${name} (the account key)` : name;
+                    keySel.add(opt);
+                }
+                keySel.value = selected;
+                gen.elt.hidden = keySel.value !== NEW_KEY;
+            };
+            fillKeyOptions(NEW_KEY);
+            keySel.addEventListener('change', () => { gen.elt.hidden = keySel.value !== NEW_KEY; });
+
             const csrInput = document.createElement('textarea');
             csrInput.id = 'csr-input';
             csrInput.placeholder = '-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----';
             csrInput.className = 'rawObject';
+            // A CSR typed or pasted by hand isn't known to be from one of our keys.
+            csrInput.addEventListener('input', (e) => { if (e.isTrusted) csrKeyName = null; });
 
-            // "Generate key and CSR" — for users who don't already have a CSR.
-            // It builds an EC P-256 key + CSR covering the order's identifiers,
-            // drops the CSR into the field above, and surfaces the private key
-            // so the user can save it (it is not persisted anywhere).
-            const genBtn = element('button', 'Generate key and CSR');
+            const genBtn = element('button', 'Generate CSR');
             genBtn.type = 'button';
-            const genStatus = element('p', identifiers.length
+            const genStatus = hintText(identifiers.length
                 ? `Will cover: ${identifiers.map(i => `${i.type}:${i.value}`).join(', ')}`
                 : 'This order has no identifiers to put in a CSR.');
-            genStatus.className = 'genStatus hint';
             if (identifiers.length === 0) genBtn.disabled = true;
-
-            const keyOut = document.createElement('textarea');
-            keyOut.className = 'rawObject';
-            keyOut.readOnly = true;
-            const keyWarning = element('h3', '⚠️ Generated private key — save it now, it is not stored');
-            keyWarning.className = 'warnText';
-            const keyOutWrap = div(keyWarning, keyOut);
-            keyOutWrap.className = 'section';
-            keyOutWrap.hidden = true;
 
             genBtn.onclick = async () => {
                 genBtn.disabled = true;
-                genStatus.innerText = 'Generating key and CSR…';
                 try {
-                    const {pem, privateKeyPem} = await generateKeyAndCsr(env.subtle, identifiers);
-                    csrInput.value = pem;
-                    // Let the requester rebuild the live payload/signed preview.
+                    let name = keySel.value;
+                    if (name === NEW_KEY) {
+                        genStatus.innerText = 'Generating key…';
+                        name = await gen.create();
+                        gen.reset();
+                        fillKeyOptions(name);
+                    }
+                    const pair = await env.keyStore.get(name);
+                    if (!pair) throw new Error(`key ${name} not found`);
+                    const der = await buildCsrDer(env.subtle, pair, identifiers);
+                    csrInput.value = derToPem(der, 'CERTIFICATE REQUEST');
+                    // Let the composer rebuild the live payload and signature.
                     csrInput.dispatchEvent(new Event('input', {bubbles: true}));
-                    keyOut.value = privateKeyPem;
-                    keyOutWrap.hidden = false;
-                    genStatus.innerText = 'Generated an EC P-256 key and CSR. Save the private key below.';
+                    csrKeyName = name;
+                    genStatus.innerText = `CSR signed with ${name} (${keyTypeOf(pair.privateKey).label}).`
+                        + (name === object.key ? ' That is the account key: expect the CA to reject it.' : '');
                 } catch (e) {
-                    genStatus.innerText = `Error generating CSR: ${e}`;
+                    genStatus.innerText = `Could not generate the CSR: ${e.message || e}`;
                 } finally {
                     genBtn.disabled = identifiers.length === 0;
                 }
             };
 
-            const genRow = div(genBtn, genStatus);
-            genRow.className = 'btnRow';
-            const csrWrap = div(
-                label('csr-input', 'CSR (PEM or Base64url-encoded DER)'),
-                csrInput,
-                genRow,
-            );
+            const keyRow = div(keySel, gen.elt, genBtn);
+            keyRow.className = 'multi-row';
+            const keyWrap = div(label('csr-key', 'Certificate key'), keyRow, genStatus);
+            keyWrap.className = 'inputWrapper';
+
+            const csrWrap = div(label('csr-input', 'CSR (PEM or Base64url-encoded DER)'), csrInput);
             csrWrap.className = 'inputWrapper';
-            f.append(csrWrap, keyOutWrap);
+            f.append(keyWrap, csrWrap);
             return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
         },
         postProcess: (resource, targetUrl) => {
             new AcmeOrder({...object, key: undefined, url: targetUrl}, env)
                 .postReload(resource, targetUrl);
+            // Remember which key the certificate will be for (shown on the key's page).
+            const stored = env.objectStore.get(targetUrl);
+            if (stored && csrKeyName) env.objectStore.put({...stored, csrKey: csrKeyName});
         },
     });
 }
@@ -775,7 +861,7 @@ function runMethod(method, directory, signer) {
     }
 
     const accountUrl = (signer && signer.kid) || '';
-    const initialKey = (signer && signer.key) || 'key1';
+    const initialKey = (signer && signer.key) || '';
 
     if (method === 'newAccount') {
         renderRequester({
@@ -786,7 +872,7 @@ function runMethod(method, directory, signer) {
             keyName: initialKey,
             kid: '', // newAccount embeds JWK; KID empty means kid=null
             directoryUrl: directory.url,
-            buildForm: (form) => newAccountForm(form, directory),
+            buildForm: (form, ctx) => newAccountForm(form, directory, ctx),
         });
         return;
     }
@@ -840,6 +926,269 @@ function runMethod(method, directory, signer) {
 }
 
 // ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/** Treeview ids for the key pages. Real objects are keyed by URL, so these can't clash. */
+export const KEYS_ID = 'keys:';
+export const keyId = (/** @type {string} */ name) => `key:${name}`;
+
+/** Names of every stored key, for the treeview. */
+export function listKeyNames() {
+    return env.keyStore.list();
+}
+
+/** First unused name of the form `${prefix}${n}`. */
+function nextKeyName(/** @type {string} */ prefix) {
+    const names = env.keyStore.list();
+    let n = 1;
+    while (names.includes(`${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
+}
+
+function keyLink(/** @type {string} */ name) {
+    return linkButton(name, () => renderKeyPage(name));
+}
+
+/** A <select> of the key types this browser can generate, filled in asynchronously. */
+function keyTypeSelect() {
+    const sel = document.createElement('select');
+    sel.title = 'Key type';
+    supportedKeyTypes(env.subtle).then((types) => {
+        for (const t of types) {
+            const opt = document.createElement('option');
+            opt.value = t.id;
+            opt.text = t.label;
+            sel.add(opt);
+        }
+        sel.value = DEFAULT_KEY_TYPE;
+    });
+    return sel;
+}
+
+/**
+ * Name + key type inputs for making a new key. Shared by the Keys page, the
+ * newAccount form and the finalize (CSR) form.
+ * @param {string} prefix - default names are `${prefix}1`, `${prefix}2`, …
+ */
+function newKeyFields(prefix) {
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.placeholder = 'key name';
+    nameInput.title = 'Key name';
+    nameInput.value = nextKeyName(prefix);
+    const typeSel = keyTypeSelect();
+    const elt = div(nameInput, typeSel);
+    elt.className = 'multi-fields';
+    return {
+        elt,
+        nameInput,
+        reset: () => { nameInput.value = nextKeyName(prefix); },
+        /** Generate and store the key; resolves to its name. */
+        create: async () => {
+            const name = checkNewKeyName(nameInput.value);
+            const pair = await generateKeyPair(env.subtle, typeSel.value || DEFAULT_KEY_TYPE);
+            await env.keyStore.put(name, pair);
+            renderTreeview();
+            return name;
+        },
+    };
+}
+
+/** Validate a name for a key about to be stored; returns it trimmed. */
+function checkNewKeyName(/** @type {string} */ raw) {
+    const name = raw.trim();
+    if (name === '') throw new Error('Give the key a name.');
+    if (env.keyStore.list().includes(name)) throw new Error(`A key named ${name} already exists.`);
+    return name;
+}
+
+/**
+ * What a key has been used for: the accounts it signs for, and the orders
+ * whose CSR it signed (shown as the certificate once there is one).
+ * @param {string} name
+ * @returns {Array<[string, string]>} [label, url] pairs
+ */
+function keyUsage(name) {
+    /** @type {Array<[string, string]>} */
+    const out = [];
+    for (const [url, o] of listObjects()) {
+        if (o.type === 'account' && o.key === name) out.push(['account', url]);
+    }
+    for (const [url, o] of listObjects()) {
+        if (o.type !== 'order' || o.csrKey !== name) continue;
+        const certUrl = o.resource && o.resource.certificate;
+        if (certUrl && getObject(certUrl)) out.push(['certificate', certUrl]);
+        else out.push(['order (no certificate yet)', url]);
+    }
+    return out;
+}
+
+/** The Keys overview: every stored key, plus a form to generate or import one. */
+export async function renderKeysPage() {
+    setSelectedUrl(KEYS_ID);
+    renderTreeview();
+    hidePoster();
+
+    const names = env.keyStore.list();
+    const list = document.createElement('ul');
+    list.className = 'linkList';
+    for (const name of names) {
+        let what;
+        try {
+            what = keyTypeOf((await env.keyStore.get(name)).privateKey).label;
+        } catch (e) {
+            what = `unreadable: ${e.message || e}`;
+        }
+        const uses = keyUsage(name).length;
+        const row = div(keyLink(name), hintText(uses ? `${what}, ${uses} use${uses === 1 ? '' : 's'}` : `${what}, unused`));
+        row.className = 'btnRow';
+        const li = document.createElement('li');
+        li.appendChild(row);
+        list.appendChild(li);
+    }
+    const listBlock = names.length ? list : hintText('No keys yet.');
+
+    // ---- Add key: generate or import ----
+    const form = document.createElement('form');
+    const nameInput = input(form, 'key-name', 'Name', nextKeyName('key'));
+
+    let importing = false;
+    const genBtn = element('button', 'Generate');
+    genBtn.type = 'button';
+    const impBtn = element('button', 'Import');
+    impBtn.type = 'button';
+    const modeToggle = div(genBtn, impBtn);
+    modeToggle.className = 'segmented';
+    const modeRow = div(modeToggle);
+    modeRow.className = 'btnRow';
+    form.appendChild(modeRow);
+
+    const typeSel = keyTypeSelect();
+    typeSel.id = 'key-type';
+    const typeWrap = div(label('key-type', 'Key type'), typeSel);
+    typeWrap.className = 'inputWrapper';
+
+    const importArea = document.createElement('textarea');
+    importArea.id = 'key-import';
+    importArea.className = 'short';
+    importArea.placeholder = '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n\nor a private JWK: {"kty": ...}';
+    const importWrap = div(label('key-import', 'Private key (PKCS#8 PEM or JWK)'), importArea);
+    importWrap.className = 'inputWrapper';
+    form.append(typeWrap, importWrap);
+
+    const applyMode = () => {
+        genBtn.classList.toggle('active', !importing);
+        impBtn.classList.toggle('active', importing);
+        typeWrap.hidden = importing;
+        importWrap.hidden = !importing;
+    };
+    genBtn.onclick = () => { importing = false; applyMode(); };
+    impBtn.onclick = () => { importing = true; applyMode(); };
+    applyMode();
+
+    const status = hintText('');
+    const addBtn = goButton('add-key', 'Add key', async () => {
+        addBtn.disabled = true;
+        status.className = 'hint';
+        status.innerText = importing ? 'Importing…' : 'Generating…';
+        try {
+            const name = checkNewKeyName(nameInput.value);
+            const pair = importing
+                ? await importKeyPair(env.subtle, importArea.value)
+                : await generateKeyPair(env.subtle, typeSel.value || DEFAULT_KEY_TYPE);
+            await env.keyStore.put(name, pair);
+            renderKeyPage(name);
+        } catch (e) {
+            status.className = 'errorText';
+            status.innerText = `${e.message || e}`;
+            addBtn.disabled = false;
+        }
+    });
+    form.append(addBtn, status);
+
+    document.getElementById('poker').replaceChildren(
+        element('h1', 'Keys'), listBlock, section('Add key', form));
+}
+
+/** One key: its type and fingerprint, what it's been used for, and exports. */
+export async function renderKeyPage(/** @type {string} */ name) {
+    setSelectedUrl(keyId(name));
+    renderTreeview();
+    hidePoster();
+    const poker = document.getElementById('poker');
+    const h1 = element('h1', `${name} Key`);
+
+    let info;
+    try {
+        const pair = await env.keyStore.get(name);
+        if (!pair) throw new Error('no such key');
+        info = await describeKeyPair(env.subtle, pair);
+    } catch (e) {
+        const err = element('p', `Could not load this key: ${e.message || e}`);
+        err.className = 'errorText';
+        poker.replaceChildren(h1, err);
+        return;
+    }
+
+    const fields = fieldList([
+        ['type', info.type.label],
+        ['JWS alg', info.type.jwsAlg],
+        ['thumbprint', info.thumbprint],
+    ]);
+
+    const uses = keyUsage(name);
+    const usage = section('Used for', uses.length
+        ? fieldList(uses.map(([what, url]) => [what, linkButton(url, () => viewObject(url))]))
+        : hintText('Not used for any account or certificate yet.'));
+
+    const pubArea = document.createElement('textarea');
+    pubArea.className = 'short';
+    pubArea.readOnly = true;
+    pubArea.value = JSON.stringify(info.publicJwk, null, 2);
+
+    // Exports: the private key only appears when asked for.
+    const exportArea = document.createElement('textarea');
+    exportArea.className = 'short';
+    exportArea.readOnly = true;
+    exportArea.hidden = true;
+    const exportRow = div();
+    exportRow.className = 'btnRow';
+    for (const [text, value] of /** @type {Array<[string, string]>} */ ([
+        ['Private key (PEM)', info.privatePem],
+        ['Private key (JWK)', JSON.stringify(info.privateJwk, null, 2)],
+        ['Public key (PEM)', info.publicPem],
+    ])) {
+        const b = element('button', text);
+        b.type = 'button';
+        b.onclick = () => {
+            exportArea.value = value;
+            exportArea.hidden = false;
+        };
+        exportRow.appendChild(b);
+    }
+
+    const del = element('button', 'Delete key');
+    del.type = 'button';
+    del.className = 'danger';
+    del.onclick = () => {
+        const warn = uses.length ? ` It is used by ${uses.length} object${uses.length === 1 ? '' : 's'}, which will no longer be able to sign.` : '';
+        if (!confirm(`Delete key ${name}?${warn} This cannot be undone.`)) return;
+        env.keyStore.delete(name);
+        renderKeysPage();
+    };
+    const delRow = div(del);
+    delRow.className = 'btnRow';
+
+    poker.replaceChildren(
+        h1, fields, usage,
+        section('Public key (JWK)', pubArea),
+        section('Export', exportRow, exportArea),
+        delRow,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Requester + Poster
 // ---------------------------------------------------------------------------
 
@@ -859,7 +1208,7 @@ function runMethod(method, directory, signer) {
  * @property {boolean} [authenticated] - initial mode; defaults to true (signed JWS)
  * @property {string} [method] - initial method when unauthenticated; defaults to GET
  * @property {boolean} [keepCentre] - request has no form: leave the centre pane as it is
- * @property {(form: HTMLFormElement) => () => any} buildForm
+ * @property {(form: HTMLFormElement, ctx: {setKey: (name: string) => void, onKeyChange: ((name: string) => void) | null}) => () => any} buildForm
  * @property {(resource: any, targetUrl: string) => void} [postProcess]
  * @property {() => void} [afterSubmit] - called after any response that doesn't navigate away
  */
@@ -943,7 +1292,13 @@ function renderRequester(cfg) {
 
     // ---- centre pane: the form only edits the payload ----
     const form = document.createElement('form');
-    const getMsg = cfg.buildForm(form);
+    // Lets a form hand a key it just generated to the composer, built below.
+    const ctx = {
+        setKey: (/** @type {string} */ _name) => {},
+        /** @type {((name: string) => void) | null} set by a form that mirrors the key choice */
+        onKeyChange: null,
+    };
+    const getMsg = cfg.buildForm(form, ctx);
     if (!cfg.keepCentre) {
         document.getElementById('poker').replaceChildren(element('h1', cfg.title), form);
     }
@@ -998,14 +1353,30 @@ function renderRequester(cfg) {
     urlInput.type = 'text';
     urlInput.value = cfg.getUrl ? cfg.getUrl() : cfg.url;
 
-    const keyInput = document.createElement('input');
-    keyInput.type = 'text';
-    keyInput.value = cfg.keyName;
+    const keySelect = document.createElement('select');
+    /** Offer every stored key; `selected` wins if it exists, else nothing is chosen. */
+    const refreshKeyOptions = (/** @type {string} */ selected) => {
+        const names = env.keyStore.list();
+        keySelect.replaceChildren();
+        if (!names.includes(selected)) {
+            const none = document.createElement('option');
+            none.value = '';
+            none.text = names.length ? 'choose a key…' : 'no keys yet';
+            keySelect.add(none);
+        }
+        for (const name of names) {
+            const opt = document.createElement('option');
+            opt.value = opt.text = name;
+            keySelect.add(opt);
+        }
+        keySelect.value = names.includes(selected) ? selected : '';
+    };
+    refreshKeyOptions(cfg.keyName);
     const kidInput = document.createElement('input');
     kidInput.type = 'text';
     kidInput.value = cfg.kid;
     kidInput.placeholder = 'empty: embed the public JWK';
-    const keyRow = div(labeled('Signing key', keyInput), labeled('Key ID (account URL)', kidInput));
+    const keyRow = div(labeled('Signing key', keySelect), labeled('Key ID (account URL)', kidInput));
     keyRow.className = 'fieldRow';
 
     const autoBox = document.createElement('input');
@@ -1112,12 +1483,16 @@ function renderRequester(cfg) {
             return;
         }
         const seq = ++protectedSeq;
-        if (nonceInput.value === '') {
+        signError = '';
+        if (keySelect.value === '') {
+            protectedArea.value = '';
+            signError = 'Needs a signing key.';
+        } else if (nonceInput.value === '') {
             protectedArea.value = '';
         } else {
             try {
                 const prot = await buildProtected({
-                    env, url: urlInput.value, key: keyInput.value,
+                    env, url: urlInput.value, key: keySelect.value,
                     kid: kidInput.value === '' ? null : kidInput.value,
                     nonce: nonceInput.value,
                 });
@@ -1139,14 +1514,14 @@ function renderRequester(cfg) {
             return;
         }
         const seq = ++signSeq;
-        if (protectedArea.value === '') {
+        if (protectedArea.value === '' || keySelect.value === '') {
             signedArea.value = '';
             updateSubmit();
             return;
         }
         try {
             const signedBody = await signText({
-                env, key: keyInput.value,
+                env, key: keySelect.value,
                 protectedText: protectedArea.value, payloadText: payloadArea.value,
             });
             if (seq !== signSeq) return;
@@ -1210,7 +1585,14 @@ function renderRequester(cfg) {
     for (const ev of ['input', 'change', 'click']) form.addEventListener(ev, onFormEdit);
 
     urlInput.addEventListener('input', () => regenProtected());
-    keyInput.addEventListener('input', () => regenProtected());
+    keySelect.addEventListener('change', () => {
+        if (ctx.onKeyChange) ctx.onKeyChange(keySelect.value);
+        regenProtected();
+    });
+    ctx.setKey = (name) => {
+        refreshKeyOptions(name);
+        regenProtected();
+    };
     kidInput.addEventListener('input', () => regenProtected());
     nonceInput.addEventListener('input', () => regenProtected());
     nonceInput.addEventListener('focus', refreshNonceOptions);
@@ -1258,7 +1640,7 @@ function renderRequester(cfg) {
                 type: cfg.type,
                 parent: cfg.parent,
                 name: cfg.getName ? cfg.getName() : (cfg.name || ''),
-                key: cfg.type === 'directory' ? undefined : keyInput.value,
+                key: cfg.type === 'directory' ? undefined : (keySelect.value || undefined),
                 directoryUrl: dirUrl(),
                 postProcess: cfg.postProcess,
             });

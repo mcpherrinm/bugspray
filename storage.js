@@ -26,6 +26,7 @@
  * @property {string} parent
  * @property {any} resource - JSON-serializable response payload. Per-type classes own the shape.
  * @property {string} [key] - Name of the signing key in the KeyStore.
+ * @property {string} [csrKey] - Orders only: name of the key that signed the CSR sent to finalize.
  * @property {HttpRequestRecord} [lastRequest]
  * @property {HttpResponseRecord} [lastResponse]
  */

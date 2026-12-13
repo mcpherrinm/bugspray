@@ -1,5 +1,5 @@
 import {listObjects} from "./storage.js";
-import {renderObject} from "./ui.js";
+import {renderObject, renderKeysPage, renderKeyPage, listKeyNames, KEYS_ID, keyId} from "./ui.js";
 
 let selectedUrl = null;
 
@@ -66,7 +66,43 @@ export function renderTreeview() {
         parentList.appendChild(item.li);
     }
 
+    root.appendChild(keysTree());
+
     document.getElementById('treeview').replaceChildren(root);
+}
+
+/**
+ * The "Keys" branch: keys live in the KeyStore, not the object store, and
+ * belong to no directory or account, so they get their own root.
+ */
+function keysTree() {
+    const item = (/** @type {string} */ cls, /** @type {string} */ id, /** @type {string} */ text, /** @type {() => void} */ open) => {
+        const li = document.createElement('li');
+        li.className = `${cls} treeItem`;
+        if (id === selectedUrl) li.classList.add('selected');
+        const toggle = document.createElement('span');
+        toggle.className = 'toggle';
+        toggle.innerText = '▼';
+        const label = document.createElement('span');
+        label.className = 'label';
+        label.innerText = text;
+        label.onclick = open;
+        const list = document.createElement('ul');
+        li.append(toggle, label, list);
+        toggle.onclick = (e) => {
+            e.stopPropagation();
+            li.classList.toggle('collapsed');
+            toggle.innerText = li.classList.contains('collapsed') ? '▶' : '▼';
+        };
+        return {li, list};
+    };
+
+    const keys = item('keysNav', KEYS_ID, 'Keys', () => renderKeysPage());
+    for (const name of listKeyNames()) {
+        keys.li.classList.add('hasChildren');
+        keys.list.appendChild(item('keyNav', keyId(name), name, () => renderKeyPage(name)).li);
+    }
+    return keys.li;
 }
 
 /**

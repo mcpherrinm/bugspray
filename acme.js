@@ -309,9 +309,13 @@ export async function submitRequest(opts) {
     let resource = null;
     if (response.ok && type) {
         resource = ingest(respText, contentType);
+        // `csrKey` (which key signed this order's CSR) isn't part of any
+        // response, so carry it over from the object being replaced.
+        const previous = env.objectStore.get(targetUrl);
         env.objectStore.put({
             url: targetUrl, type, name, parent,
             resource, key: keyName, lastRequest, lastResponse,
+            ...(previous && previous.csrKey ? {csrKey: previous.csrKey} : {}),
         });
         if (opts.postProcess) opts.postProcess(resource, targetUrl);
     }

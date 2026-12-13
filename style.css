@@ -218,6 +218,8 @@ textarea {
     resize: vertical;
 }
 
+textarea.short { height: 9rem; }
+
 label, .fieldLabel {
     font-size: var(--fs-xs);
     font-weight: 600;
@@ -263,7 +265,8 @@ form {
 
 .multi-row select {
     flex: none;
-    width: 5rem;
+    width: auto;
+    max-width: 12rem;
 }
 
 .multi-add { align-self: flex-start; }
@@ -396,6 +399,8 @@ form {
 .challengeNav > .label::before { content: "🎲 "; }
 .certificateNav > .label::before { content: "📜 "; }
 .noncesNav > .label::before { content: "📦 "; }
+.keysNav > .label::before { content: "🗝️ "; }
+.keyNav > .label::before { content: "🔑 "; }
 
 .treeItem.selected > .label {
     background: var(--accent-tint);
@@ -540,6 +545,8 @@ dl.fields dd {
 }
 
 .composerBody select { width: auto; }
+
+.composerBody .fieldRow select { width: 100%; }
 
 .fieldRow {
     display: grid;
