@@ -1,238 +1,152 @@
 #!/usr/bin/env bun
-import {readFileSync, writeFileSync, unlinkSync} from "node:fs";
+import {readFileSync, writeFileSync, rmSync} from "node:fs";
 import {spawnSync} from "node:child_process";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+import {parseArgs} from "node:util";
 import {buildNodeEnv} from "./nodeEnv.js";
 import {
-    AcmeDirectory, AcmeOrder, AcmeAuthorization, AcmeChallenge,
-    fromStored, getNoncePool, resetNoncePools,
-    NO_NONCE_SENTINEL, buildSigned, submitSigned,
+    AcmeDirectory, AcmeOrder, AcmeChallenge, NoncePool,
+    fromStored, formatIdentifier, sendRequest,
 } from "./acme.js";
 import {generateKeyAndCsr} from "./csr.js";
+import {generateKeyPair} from "./keys.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
  * @typedef {import("./storage.js").StoredObject} StoredObject
+ * @typedef {import("./acme.js").AcmeObject} AcmeObject
  */
 
-// ---------------------------------------------------------------------------
-// argv parser
-// ---------------------------------------------------------------------------
+const CLI = 'bun run cli.js';
 
-/** @param {string[]} argv */
-function parseArgs(argv) {
-    /** @type {string[]} */
-    const positionals = [];
-    /** @type {Record<string, string | true>} */
-    const flags = {};
-    for (let i = 0; i < argv.length; i++) {
-        const a = argv[i];
-        if (!a.startsWith('--')) { positionals.push(a); continue; }
-        const body = a.slice(2);
-        let name;
-        /** @type {string | true} */
-        let val;
-        if (body.includes('=')) {
-            const eq = body.indexOf('=');
-            name = body.slice(0, eq);
-            val = body.slice(eq + 1);
-        } else {
-            name = body;
-            const next = argv[i + 1];
-            if (next !== undefined && !next.startsWith('--')) {
-                val = next;
-                i++;
-            } else {
-                val = true;
-            }
-        }
-        flags[name] = val;
-    }
-    return {positionals, flags};
-}
-
-/** @param {Record<string, string | true>} flags @param {string} name */
-function strFlag(flags, name) {
-    return typeof flags[name] === 'string' ? /** @type {string} */ (flags[name]) : null;
-}
-
-// ---------------------------------------------------------------------------
-// helpers
-// ---------------------------------------------------------------------------
-
-/** @param {string} msg */
-function die(msg) { console.error(msg); process.exit(1); }
-
-/** @param {Env} env @param {string} url */
-function findDirectoryUrl(env, url) {
-    let cur = env.objectStore.get(url);
-    let here = url;
-    while (cur && cur.type !== 'directory') {
-        here = cur.parent;
-        cur = env.objectStore.get(here);
-    }
-    return cur ? cur.url : null;
+/** @param {string} msg @returns {never} */
+function die(msg) {
+    console.error(msg);
+    process.exit(1);
 }
 
 /** @param {Env} env @param {string} url */
-function findAccountUrl(env, url) {
-    let cur = env.objectStore.get(url);
-    let here = url;
-    while (cur && cur.type !== 'account') {
-        here = cur.parent;
-        cur = env.objectStore.get(here);
-    }
-    return cur ? cur.url : null;
+function mustGet(env, url) {
+    return env.objectStore.get(url) || die(`unknown URL: ${url}`);
 }
 
 /** @param {Env} env @param {string} parentUrl @param {string} type */
 function childrenOfType(env, parentUrl, type) {
-    /** @type {StoredObject[]} */
-    const out = [];
-    for (const [, o] of env.objectStore.list()) {
-        if (o.parent === parentUrl && o.type === type) out.push(o);
-    }
-    return out;
+    return Array.from(env.objectStore.list(), ([, o]) => o)
+        .filter((o) => o.parent === parentUrl && o.type === type);
 }
 
-/** @param {string} body @param {string | null} ct */
-function prettyBody(body, ct) {
-    if (!body) return '';
-    if (!ct || ct.includes('json')) {
-        try { return JSON.stringify(JSON.parse(body), null, 2); } catch { /* fall through */ }
+/** Pretty-print a JSON body if it parses, else return it as it is. @param {string} body */
+function prettyBody(body) {
+    try {
+        return JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+        return body;
     }
-    return body;
 }
 
-/** @param {Env} env @param {string} type */
-function postProcessFor(env, type) {
-    if (type === 'order') {
-        return (/** @type {any} */ resource, /** @type {string} */ targetUrl) => {
-            const s = env.objectStore.get(targetUrl);
-            if (s) new AcmeOrder(s, env).postReload(resource, targetUrl);
-        };
+/** @param {import("./acme.js").SubmitResult} result */
+function printExchange({ok, lastRequest: req, lastResponse: resp}) {
+    console.log(`${req.method} ${req.url}`);
+    for (const [k, v] of Object.entries(req.headers)) console.log(`${k}: ${v}`);
+    console.log();
+    if (req.body) {
+        const jws = JSON.parse(req.body);
+        const decode = (/** @type {string} */ part) => prettyBody(Buffer.from(part, 'base64url').toString('utf8'));
+        console.log(`--- payload ---\n${decode(jws.payload)}\n`);
+        console.log(`--- protected ---\n${decode(jws.protected)}\n`);
+        console.log(`--- signed ---\n${req.body}\n`);
     }
-    if (type === 'authorization') {
-        return (/** @type {any} */ resource, /** @type {string} */ targetUrl) => {
-            const s = env.objectStore.get(targetUrl);
-            if (s) new AcmeAuthorization(s, env).postReload(resource, targetUrl);
-        };
-    }
-    return undefined;
+    console.log(`${ok ? '✓' : '✗'} ${resp.status} ${resp.statusText}`);
+    for (const [k, v] of resp.headers) console.log(`${k}: ${v}`);
+    console.log();
+    if (resp.body) console.log(`${prettyBody(resp.body)}\n`);
 }
 
 // ---------------------------------------------------------------------------
-// subcommand: directory <url>
+// directory / list / tree / raw / view / nonce / clear
 // ---------------------------------------------------------------------------
 
 /** @param {Env} env @param {string} url @param {string} name */
 async function cmdDirectory(env, url, name) {
-    const resp = await env.fetch(url);
-    const text = await resp.text();
-    if (!resp.ok) {
-        console.error(`${resp.status} ${resp.statusText}`);
-        console.error(text);
+    const directory = new AcmeDirectory({url, name, type: 'directory', parent: '', resource: null}, env);
+    const result = await sendRequest(env, directory.request('reload'));
+    if (!result.ok) {
+        printExchange(result);
         process.exit(1);
     }
-    getNoncePool(env, url).captureFromHeaders(resp.headers);
-    const directory = JSON.parse(text);
-    env.objectStore.put({url, name: name || '', type: 'directory', parent: '', resource: directory});
     console.log(`directory stored: ${url}`);
-    console.log(`Next: bun run cli.js view ${url}`);
+    console.log(`Next: ${CLI} view ${url}`);
 }
 
-// ---------------------------------------------------------------------------
-// subcommand: list / tree / raw / view / nonce / clear
-// ---------------------------------------------------------------------------
+/** @param {StoredObject} o */
+function describe(o) {
+    return `[${o.type}] ${o.url}${o.name ? ` (${o.name})` : ''}`;
+}
 
-/** @param {Env} env @param {string | null} type */
+/** @param {Env} env @param {string | undefined} type */
 function cmdList(env, type) {
-    let any = false;
-    for (const [url, o] of env.objectStore.list()) {
-        if (type && o.type !== type) continue;
-        const label = o.name ? ` (${o.name})` : '';
-        console.log(`[${o.type}] ${url}${label}`);
-        any = true;
-    }
-    if (!any) console.log('(empty)');
+    const lines = Array.from(env.objectStore.list(), ([, o]) => o)
+        .filter((o) => !type || o.type === type)
+        .map(describe);
+    console.log(lines.length ? lines.join('\n') : '(empty)');
 }
 
 /** @param {Env} env */
 function cmdTree(env) {
-    /** @type {Map<string, StoredObject[]>} */
-    const byParent = new Map();
-    for (const [, o] of env.objectStore.list()) {
-        const arr = byParent.get(o.parent) || [];
-        arr.push(o);
-        byParent.set(o.parent, arr);
-    }
-    /** @param {string} parentUrl @param {number} depth */
-    function render(parentUrl, depth) {
-        const kids = byParent.get(parentUrl) || [];
-        for (const k of kids) {
-            const label = k.name ? ` (${k.name})` : '';
-            console.log(`${'  '.repeat(depth)}[${k.type}] ${k.url}${label}`);
-            render(k.url, depth + 1);
+    const all = Array.from(env.objectStore.list(), ([, o]) => o);
+    const render = (/** @type {string} */ parentUrl, /** @type {number} */ depth) => {
+        for (const o of all.filter((o) => o.parent === parentUrl)) {
+            console.log(`${'  '.repeat(depth)}${describe(o)}`);
+            render(o.url, depth + 1);
         }
-    }
+    };
     render('', 0);
 }
 
 /** @param {Env} env @param {string} url */
 function cmdRaw(env, url) {
-    const s = env.objectStore.get(url);
-    if (!s) die(`unknown URL: ${url}`);
-    console.log(JSON.stringify({
-        resource: s.resource,
-        lastRequest: s.lastRequest,
-        lastResponse: s.lastResponse,
-    }, null, 2));
+    const {resource, lastRequest, lastResponse} = mustGet(env, url);
+    console.log(JSON.stringify({resource, lastRequest, lastResponse}, null, 2));
 }
 
 /** @param {Env} env @param {string} url */
 async function cmdView(env, url) {
-    const stored = env.objectStore.get(url);
-    if (!stored) die(`unknown URL: ${url}`);
-    console.log(`[${stored.type}] ${url}`);
-    if (stored.name) console.log(`  name: ${stored.name}`);
+    const stored = mustGet(env, url);
+    console.log(describe(stored));
 
     if (stored.type === 'nonces') {
-        const pool = getNoncePool(env, stored.parent);
-        console.log(`  pool size: ${pool.entries.length}`);
-        for (const e of pool.entries) {
-            const t = e.timestamp ? new Date(e.timestamp).toISOString() : 'unknown';
-            console.log(`    ${e.nonce}  (${t})`);
+        const {entries} = new NoncePool(env, stored.parent);
+        console.log(`  pool size: ${entries.length}`);
+        for (const e of entries) {
+            console.log(`    ${e.nonce}  (${e.timestamp ? new Date(e.timestamp).toISOString() : 'unknown'})`);
         }
         return;
     }
 
     if (!stored.resource) {
         console.log('  (resource not yet fetched)');
-        console.log(`Next: bun run cli.js call ${url} reload`);
+        console.log(`Next: ${CLI} call ${url} reload`);
         return;
     }
 
     const obj = fromStored(stored, env);
-    for (const [k, v] of obj.displayFields()) {
-        console.log(`  ${k}: ${v}`);
-    }
+    for (const [k, v] of obj.displayFields()) console.log(`  ${k}: ${v}`);
     const kids = obj.children();
     if (kids.length > 0) {
         console.log('children:');
         for (const ch of kids) console.log(`  ${ch.label}: ${ch.url}`);
     }
-    const methods = obj.methodNames().filter(m => obj.methodEnabled(m));
+    const methods = obj.methodNames().filter((m) => obj.methodEnabled(m));
     if (methods.length > 0) console.log(`methods: ${methods.join(' ')}`);
 
     if (obj instanceof AcmeChallenge) {
         const items = await obj.instructions();
-        if (items.length > 0) {
-            console.log('instructions:');
-            for (const item of items) {
-                if (item.text) console.log(`  ${item.text}`);
-                if (item.copiable) console.log(`    ${item.copiable}`);
-            }
+        if (items.length > 0) console.log('instructions:');
+        for (const item of items) {
+            if (item.text) console.log(`  ${item.text}`);
+            if (item.copiable) console.log(`    ${item.copiable}`);
         }
     }
 
@@ -241,248 +155,142 @@ async function cmdView(env, url) {
 
 /** @param {Env} env @param {string} url */
 async function cmdNonce(env, url) {
-    const dirUrl = findDirectoryUrl(env, url);
-    if (!dirUrl) die(`no directory found for ${url}`);
-    const stored = env.objectStore.get(dirUrl);
-    if (!stored) die(`directory not stored: ${dirUrl}`);
-    const dir = new AcmeDirectory(stored, env);
-    const nonce = await dir.newNonce();
-    console.log(nonce ? `Added nonce: ${nonce}` : 'No replay-nonce header in response');
-    console.log(`Pool size: ${getNoncePool(env, dirUrl).entries.length}`);
+    const directory = fromStored(mustGet(env, url), env).directory || die(`no directory found for ${url}`);
+    const result = await sendRequest(env, directory.request('newNonce'));
+    const nonce = result.lastResponse.headers.find(([k]) => k.toLowerCase() === 'replay-nonce');
+    console.log(nonce ? `Added nonce: ${nonce[1]}` : 'No replay-nonce header in response');
+    console.log(`Pool size: ${new NoncePool(env, directory.url).entries.length}`);
 }
 
 /** @param {Env} env @param {boolean} yes */
 function cmdClear(env, yes) {
     if (!yes) {
-        const ans = prompt('Clear all state? [y/N]');
+        const ans = prompt('Clear all stored objects? [y/N]');
         if (!ans || !ans.toLowerCase().startsWith('y')) {
             console.log('Aborted.');
             return;
         }
     }
     env.objectStore.clear();
-    resetNoncePools();
     console.log('Cleared.');
 }
 
 // ---------------------------------------------------------------------------
-// subcommand: call <url> <method>
+// call <url> <method>
 // ---------------------------------------------------------------------------
 
-const DEFAULT_TEMPLATES = {
-    newAccount: JSON.stringify({
-        termsOfServiceAgreed: true,
-        contact: ["mailto:you@example.com"],
-        onlyReturnExisting: false,
-    }, null, 2),
-    newOrder: JSON.stringify({identifiers: [{type: "dns", value: "example.com"}]}, null, 2),
-    newAuthz: JSON.stringify({identifier: {type: "dns", value: "example.com"}}, null, 2),
-    finalize: JSON.stringify({csr: ""}, null, 2),
-    respond: JSON.stringify({}, null, 2),
+/** Payloads to start editing from, where the bare minimum isn't a useful example. */
+const TEMPLATES = {
+    newAccount: {termsOfServiceAgreed: true, contact: ["mailto:you@example.com"], onlyReturnExisting: false},
+    newOrder: {identifiers: [{type: "dns", value: "example.com"}]},
+    newAuthz: {identifier: {type: "dns", value: "example.com"}},
 };
 
-/** Storage type to record under, for each directory-level method. */
-const METHOD_TYPE = {
-    newOrder: 'order',
-    newAuthz: 'authorization',
-    revokeCert: 'revokeCert',
-    keyChange: 'keyChange',
-};
+/**
+ * The object a method belongs to. Account methods may be called on the
+ * directory when it is clear which account is meant.
+ * @param {Env} env
+ * @param {string} url
+ * @param {string} method
+ * @param {string | undefined} accountUrl - from --account
+ * @returns {AcmeObject}
+ */
+function resolveTarget(env, url, method, accountUrl) {
+    const obj = fromStored(mustGet(env, url), env);
+    if (!(obj instanceof AcmeDirectory) || method === 'reload' || obj.methodNames().includes(method)) return obj;
+    if (!accountUrl) {
+        const accounts = childrenOfType(env, url, 'account');
+        if (accounts.length === 0) die(`no account exists for ${url}\nRun: ${CLI} call ${url} newAccount --edit`);
+        if (accounts.length > 1) {
+            die(`multiple accounts available; pass --account <url>:\n${accounts.map((a) => `  ${a.url}`).join('\n')}`);
+        }
+        accountUrl = accounts[0].url;
+    }
+    return fromStored(mustGet(env, accountUrl), env);
+}
+
+/** Let the user edit `text` in $EDITOR. @param {string} text */
+function editText(text) {
+    const tmp = join(tmpdir(), `bugspray-${process.pid}-${Date.now()}.json`);
+    writeFileSync(tmp, text);
+    try {
+        const res = spawnSync(process.env.EDITOR || 'vi', [tmp], {stdio: 'inherit'});
+        if (res.status !== 0) die('Editor exited non-zero; aborting.');
+        return readFileSync(tmp, 'utf8');
+    } finally {
+        rmSync(tmp, {force: true});
+    }
+}
 
 /**
  * @param {Env} env
  * @param {string} url
  * @param {string} method
- * @param {Record<string, string | true>} flags
+ * @param {Record<string, any>} flags
  */
 async function cmdCall(env, url, method, flags) {
-    const obj = env.objectStore.get(url);
-    if (!obj) die(`unknown URL: ${url}`);
-
-    let targetUrl, kid, type, parent, initialPayload;
-    let normalizeCsr = false;
-
-    if (method === 'reload') {
-        if (obj.type === 'directory') die('use `directory <url>` to refresh a directory');
-        targetUrl = url;
-        kid = findAccountUrl(env, url);
-        if (!kid) die(`no account found in parent chain of ${url}`);
-        type = obj.type;
-        parent = obj.parent;
-        initialPayload = '';
-    } else if (method === 'newAccount') {
-        if (obj.type !== 'directory') die('newAccount must be called on a directory');
-        targetUrl = obj.resource && obj.resource.newAccount;
-        if (!targetUrl) die('directory does not advertise newAccount');
-        kid = null;
-        type = 'account';
-        parent = url;
-        initialPayload = DEFAULT_TEMPLATES.newAccount;
-    } else if (METHOD_TYPE[method]) {
-        let dirUrl, accountUrl;
-        if (obj.type === 'directory') {
-            dirUrl = url;
-            const acctOverride = strFlag(flags, 'account');
-            if (acctOverride) {
-                accountUrl = acctOverride;
-            } else {
-                const accts = childrenOfType(env, url, 'account');
-                if (accts.length === 0) {
-                    die(`no account exists for ${url}\n` +
-                        `Run: bun run cli.js call ${url} newAccount --edit`);
-                }
-                if (accts.length > 1) {
-                    console.error('multiple accounts available; pass --account <url>:');
-                    for (const a of accts) console.error(`  ${a.url}`);
-                    process.exit(1);
-                }
-                accountUrl = accts[0].url;
-            }
-        } else if (obj.type === 'account') {
-            accountUrl = url;
-            dirUrl = obj.parent;
-        } else {
-            die(`${method} must be called on a directory or account`);
-        }
-        const dir = env.objectStore.get(dirUrl);
-        if (!dir) die(`directory not stored: ${dirUrl}`);
-        targetUrl = dir.resource && dir.resource[method];
-        if (!targetUrl) die(`directory does not advertise ${method}`);
-        kid = accountUrl;
-        type = METHOD_TYPE[method];
-        parent = accountUrl;
-        initialPayload = DEFAULT_TEMPLATES[method] || '{}';
-    } else if (method === 'finalize') {
-        if (obj.type !== 'order') die('finalize must be called on an order');
-        targetUrl = obj.resource && obj.resource.finalize;
-        if (!targetUrl) die('order does not advertise finalize URL');
-        kid = findAccountUrl(env, url);
-        type = 'order';
-        parent = obj.parent;
-        initialPayload = DEFAULT_TEMPLATES.finalize;
-        normalizeCsr = true;
-    } else if (method === 'respond') {
-        if (obj.type !== 'challenge') die('respond must be called on a challenge');
-        targetUrl = url;
-        kid = findAccountUrl(env, url);
-        type = 'challenge';
-        parent = obj.parent;
-        initialPayload = DEFAULT_TEMPLATES.respond;
-    } else {
-        die(`unknown method: ${method}`);
-        return; // unreachable, for typecheck
+    const obj = resolveTarget(env, url, method, flags.account);
+    let request;
+    try {
+        request = obj.request(method);
+    } catch (e) {
+        die(e.message);
     }
 
-    let payloadText;
-    const payloadFile = strFlag(flags, 'payload-file');
-    const payloadFlag = strFlag(flags, 'payload');
-    if (payloadFile !== null) {
-        payloadText = readFileSync(payloadFile, 'utf8');
-    } else if (payloadFlag !== null) {
-        payloadText = payloadFlag;
-    } else {
-        payloadText = initialPayload;
-    }
-
-    if (flags.edit) {
-        const tmp = join(tmpdir(), `bugspray-${process.pid}-${Date.now()}.json`);
-        writeFileSync(tmp, payloadText);
-        const editor = process.env.EDITOR || 'vi';
-        const res = spawnSync(editor, [tmp], {stdio: 'inherit'});
-        if (res.status !== 0) {
-            try { unlinkSync(tmp); } catch { /* ignore */ }
-            console.error('Editor exited non-zero; aborting.');
-            process.exit(res.status || 1);
-        }
-        payloadText = readFileSync(tmp, 'utf8');
-        try { unlinkSync(tmp); } catch { /* ignore */ }
-    }
-
-    let payload;
-    if (payloadText.trim() === '') {
-        payload = '';
-    } else {
+    let payload = request.payload;
+    if (request.authenticated) {
+        const template = TEMPLATES[method] ?? request.payload;
+        let payloadText = flags['payload-file'] !== undefined
+            ? readFileSync(flags['payload-file'], 'utf8')
+            : flags.payload ?? (template === '' ? '' : JSON.stringify(template, null, 2));
+        if (flags.edit) payloadText = editText(payloadText);
         try {
-            payload = JSON.parse(payloadText);
+            payload = payloadText.trim() === '' ? '' : JSON.parse(payloadText);
         } catch (e) {
-            die(`payload is not valid JSON: ${e instanceof Error ? e.message : e}`);
-            return;
+            die(`payload is not valid JSON: ${e.message}`);
+        }
+
+        if (obj instanceof AcmeOrder && method === 'finalize') {
+            if (!payload || typeof payload !== 'object') payload = {};
+            if (flags['gen-csr']) {
+                // Build a key + CSR for the order's identifiers and save the private key.
+                const identifiers = obj.resource.identifiers || [];
+                if (identifiers.length === 0) die('order has no identifiers to put in a CSR');
+                const {base64url, privateKeyPem} = await generateKeyAndCsr(env.subtle, identifiers);
+                writeFileSync(flags['key-out'], privateKeyPem);
+                console.log(`Generated EC P-256 key + CSR for: ${identifiers.map(formatIdentifier).join(', ')}`);
+                console.log(`Wrote private key to ${flags['key-out']}\n`);
+                payload.csr = base64url;
+            } else if (typeof payload.csr === 'string') {
+                payload.csr = AcmeOrder.normalizeCsr(payload.csr);
+            }
+        }
+
+        request.key = flags.key || request.key || 'key1';
+        // An account starts with a key; this is the one place a key gets made.
+        if (method === 'newAccount' && !(await env.keyStore.get(request.key))) {
+            await env.keyStore.put(request.key, await generateKeyPair(env.subtle));
+            console.log(`Generated account key ${request.key}\n`);
+        }
+
+        if (new NoncePool(env, request.directoryUrl).entries.length === 0) {
+            die(`No nonce available.\nNext: ${CLI} nonce ${request.directoryUrl}`);
         }
     }
 
-    // --gen-csr: build a key + CSR for the order's identifiers, save the
-    // private key, and inject the (already base64url) CSR into the payload.
-    if (method === 'finalize' && flags['gen-csr']) {
-        const identifiers = (obj.resource && obj.resource.identifiers) || [];
-        if (identifiers.length === 0) die('order has no identifiers to put in a CSR');
-        const {base64url, privateKeyPem} = await generateKeyAndCsr(env.subtle, identifiers);
-        const keyOut = strFlag(flags, 'key-out') || './bugspray-csr-key.pem';
-        writeFileSync(keyOut, privateKeyPem);
-        console.log(`Generated EC P-256 key + CSR for: ${identifiers.map(/** @param {any} i */ i => `${i.type}:${i.value}`).join(', ')}`);
-        console.log(`Wrote private key to ${keyOut}`);
-        console.log();
-        if (!payload || typeof payload !== 'object') payload = {};
-        payload.csr = base64url;
-        normalizeCsr = false; // already base64url DER
+    let result;
+    try {
+        result = await sendRequest(env, request, payload);
+    } catch (e) {
+        die(`${e.message || e}`);
     }
+    printExchange(result);
 
-    if (normalizeCsr && payload && typeof payload === 'object' && typeof payload.csr === 'string') {
-        payload.csr = AcmeOrder.normalizeCsr(payload.csr);
-    }
-
-    const directoryUrl = findDirectoryUrl(env, url) || url;
-    const pool = getNoncePool(env, directoryUrl);
-    const nonce = pool.take();
-    if (nonce === NO_NONCE_SENTINEL) {
-        console.error('No nonce available.');
-        console.error(`Next: bun run cli.js nonce ${directoryUrl}`);
-        process.exit(1);
-    }
-
-    const keyName = strFlag(flags, 'key') || obj.key || 'key1';
-
-    const {protectedData, signedBody} = await buildSigned({
-        env, url: targetUrl, key: keyName, kid, nonce, payload,
-    });
-
-    console.log(`POST ${targetUrl}`);
-    console.log('Content-Type: application/jose+json');
-    console.log();
-    console.log('--- payload ---');
-    console.log(typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2));
-    console.log();
-    console.log('--- protected ---');
-    console.log(JSON.stringify(protectedData, null, 2));
-    console.log();
-    console.log('--- signed ---');
-    console.log(signedBody);
-    console.log();
-
-    const result = await submitSigned({
-        env, url: targetUrl, signedBody,
-        type, parent, name: '',
-        key: keyName, directoryUrl,
-        postProcess: postProcessFor(env, type),
-    });
-
-    const resp = result.lastResponse;
-    console.log(`${result.ok ? '✓' : '✗'} ${resp.status} ${resp.statusText}`);
-    for (const [k, v] of resp.headers) console.log(`${k}: ${v}`);
-    console.log();
-    const pretty = prettyBody(resp.body, resp.contentType);
-    if (pretty) console.log(pretty);
-    console.log();
-
-    if (!result.ok) {
-        console.log(`Next: bun run cli.js nonce ${directoryUrl}`);
-        process.exit(1);
-    }
-
-    console.log(`Stored ${type}.`);
-    const newStored = env.objectStore.get(result.targetUrl);
-    if (newStored) {
-        const newObj = fromStored(newStored, env);
-        await printNextSteps(env, newObj);
+    if (!result.ok) process.exit(1);
+    const stored = env.objectStore.get(result.targetUrl);
+    if (request.type && stored) {
+        console.log(`Stored ${request.type}.`);
+        printNextSteps(env, fromStored(stored, env));
     }
 }
 
@@ -490,167 +298,134 @@ async function cmdCall(env, url, method, flags) {
 // next-step hints
 // ---------------------------------------------------------------------------
 
-/** @param {Env} env @param {import("./acme.js").AcmeObject} obj */
+/** @param {Env} env @param {AcmeObject} obj */
 function printNextSteps(env, obj) {
-    const type = obj.type;
-    const url = obj.url;
-    const r = obj.resource;
-    if (type === 'directory') {
-        const accts = childrenOfType(env, url, 'account');
-        const pool = getNoncePool(env, url);
-        /** @type {string[]} */
-        const hints = [];
-        if (pool.entries.length === 0) hints.push(`bun run cli.js nonce ${url}`);
-        if (accts.length > 0) {
-            for (const a of accts) hints.push(`bun run cli.js call ${a.url} newOrder --edit`);
-        } else {
-            hints.push(`bun run cli.js call ${url} newAccount --edit`);
+    const {type, url, resource: r} = obj;
+    /** @type {string[]} */
+    const next = [];
+    if (!r) {
+        next.push(`call ${url} reload`);
+    } else if (type === 'directory') {
+        if (new NoncePool(env, url).entries.length === 0) next.push(`nonce ${url}`);
+        const accounts = childrenOfType(env, url, 'account');
+        for (const a of accounts) next.push(`call ${a.url} newOrder --edit`);
+        if (accounts.length === 0) next.push(`call ${url} newAccount --edit`);
+    } else if (type === 'account') {
+        next.push(`call ${url} newOrder --edit`);
+    } else if (type === 'order') {
+        if (r.status === 'pending') {
+            for (const u of r.authorizations || []) next.push(`view ${u}`);
+        } else if (r.status === 'ready') {
+            next.push(`call ${url} finalize --gen-csr`);
+        } else if (r.status === 'processing') {
+            next.push(`call ${url} reload`);
+        } else if (r.status === 'valid' && r.certificate) {
+            next.push(`view ${r.certificate}`);
         }
-        console.log('Next:');
-        for (const h of hints) console.log(`  ${h}`);
-        return;
-    }
-    if (type === 'account') {
-        console.log(`Next: bun run cli.js call ${url} newOrder --edit`);
-        return;
-    }
-    if (type === 'order') {
-        const status = r && r.status;
-        const authzUrls = r && Array.isArray(r.authorizations) ? r.authorizations : [];
-        if (status === 'pending') {
-            console.log('Next:');
-            for (const u of authzUrls) console.log(`  bun run cli.js view ${u}`);
-        } else if (status === 'ready') {
-            console.log(`Next: bun run cli.js call ${url} finalize --edit`);
-        } else if (status === 'processing') {
-            console.log(`Next: bun run cli.js call ${url} reload`);
-        } else if (status === 'valid' && r.certificate) {
-            console.log(`Next: bun run cli.js view ${r.certificate}`);
+    } else if (type === 'authorization') {
+        for (const c of r.challenges || []) {
+            if (c.status === 'pending') next.push(`view ${c.url}`);
         }
-        return;
+    } else if (type === 'challenge') {
+        if (r.status === 'pending') next.push(`call ${url} respond`);
+        else if (r.status === 'processing') next.push(`call ${url} reload`);
+    } else if (type === 'certificate' && obj.parent) {
+        next.push(`view ${obj.parent}`);
     }
-    if (type === 'authorization') {
-        if (!r) {
-            console.log(`Next: bun run cli.js call ${url} reload`);
-            return;
-        }
-        const chs = Array.isArray(r.challenges) ? r.challenges : [];
-        const pending = chs.filter(/** @param {any} c */ c => c.status === 'pending');
-        if (pending.length > 0) {
-            console.log('Next:');
-            for (const c of pending) console.log(`  bun run cli.js view ${c.url}`);
-        }
-        return;
-    }
-    if (type === 'challenge') {
-        const status = r && r.status;
-        if (status === 'pending') {
-            console.log(`Next: bun run cli.js call ${url} respond`);
-        } else if (status === 'processing') {
-            console.log(`Next: bun run cli.js call ${url} reload`);
-        }
-        return;
-    }
-    if (type === 'certificate') {
-        if (r && Array.isArray(r.chain)) {
-            console.log(`chain length: ${r.chain.length}`);
-        }
-        if (obj.parent) console.log(`Next: bun run cli.js view ${obj.parent}`);
-    }
-}
 
-// ---------------------------------------------------------------------------
-// help
-// ---------------------------------------------------------------------------
-
-/** @param {string} [cmd] */
-function cmdHelp(cmd) {
-    const usage = {
-        directory: 'directory <url> [--name <str>]   fetch and store a directory (plain GET)',
-        list:      'list [--type <t>]                list stored objects',
-        tree:      'tree                             print object tree',
-        view:      'view <url>                       show an object, methods, and next steps',
-        raw:       'raw <url>                        dump resource + last HTTP exchange as JSON',
-        nonce:     'nonce <url>                      GET newNonce for the URL\'s directory',
-        call:      'call <url> <method> [--payload <json>] [--payload-file <p>] [--edit] [--key <n>] [--account <a>]\n' +
-                   '                                   finalize also takes [--gen-csr] [--key-out <p>] to generate a key+CSR',
-        reload:    'reload <url> [--edit]            alias for `call <url> reload`',
-        clear:     'clear [--yes]                    wipe the state file and nonce pools',
-        help:      'help [<command>]                 this help',
-    };
-    if (cmd && usage[cmd]) {
-        console.log(`bun run cli.js ${usage[cmd]}`);
-        return;
-    }
-    console.log('bun run cli.js <command> [args]');
-    console.log('commands:');
-    for (const k of Object.keys(usage)) console.log(`  ${usage[k]}`);
-    console.log('');
-    console.log('global flags:');
-    console.log('  --state <path>   state file (default ./bugspray-state.json)');
-    console.log('');
-    console.log('compat: `bun run cli.js <https-url>` is shorthand for `directory <url>`.');
+    if (next.length === 1) console.log(`Next: ${CLI} ${next[0]}`);
+    else if (next.length > 1) console.log(`Next:\n${next.map((n) => `  ${CLI} ${n}`).join('\n')}`);
 }
 
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
-const {positionals, flags} = parseArgs(process.argv.slice(2));
-const statePath = strFlag(flags, 'state') || './bugspray-state.json';
-const env = buildNodeEnv({statePath});
+const {positionals: [cmd, ...args], values: flags} = parseArgs({
+    allowPositionals: true,
+    options: {
+        state: {type: 'string', default: './bugspray-state.json'},
+        name: {type: 'string', default: ''},
+        type: {type: 'string'},
+        yes: {type: 'boolean', default: false},
+        payload: {type: 'string'},
+        'payload-file': {type: 'string'},
+        edit: {type: 'boolean', default: false},
+        key: {type: 'string'},
+        account: {type: 'string'},
+        'gen-csr': {type: 'boolean', default: false},
+        'key-out': {type: 'string', default: './bugspray-csr-key.pem'},
+    },
+});
 
-const cmd = positionals[0];
+/** @type {Record<string, {usage: string, args?: number, run: (env: Env) => void | Promise<void>}>} */
+const COMMANDS = {
+    directory: {
+        usage: 'directory <url> [--name <str>]   fetch and store a directory (plain GET)',
+        args: 1, run: (env) => cmdDirectory(env, args[0], flags.name),
+    },
+    list: {
+        usage: 'list [--type <t>]                list stored objects',
+        run: (env) => cmdList(env, flags.type),
+    },
+    tree: {
+        usage: 'tree                             print object tree',
+        run: cmdTree,
+    },
+    view: {
+        usage: 'view <url>                       show an object, methods, and next steps',
+        args: 1, run: (env) => cmdView(env, args[0]),
+    },
+    raw: {
+        usage: 'raw <url>                        dump resource + last HTTP exchange as JSON',
+        args: 1, run: (env) => cmdRaw(env, args[0]),
+    },
+    nonce: {
+        usage: 'nonce <url>                      fetch a nonce for the URL\'s directory',
+        args: 1, run: (env) => cmdNonce(env, args[0]),
+    },
+    call: {
+        usage: 'call <url> <method> [--payload <json>] [--payload-file <p>] [--edit] [--key <n>] [--account <a>]\n' +
+               '                                   finalize also takes [--gen-csr] [--key-out <p>] to generate a key+CSR',
+        args: 2, run: (env) => cmdCall(env, args[0], args[1], flags),
+    },
+    reload: {
+        usage: 'reload <url>                     alias for `call <url> reload`',
+        args: 1, run: (env) => cmdCall(env, args[0], 'reload', flags),
+    },
+    clear: {
+        usage: 'clear [--yes]                    delete every stored object (keys are kept)',
+        run: (env) => cmdClear(env, flags.yes),
+    },
+    help: {
+        usage: 'help                             this help',
+        run: () => printHelp(),
+    },
+};
+
+function printHelp() {
+    console.log(`${CLI} <command> [args]`);
+    console.log('commands:');
+    for (const {usage} of Object.values(COMMANDS)) console.log(`  ${usage}`);
+    console.log('\nglobal flags:\n  --state <path>   state file (default ./bugspray-state.json)');
+    console.log(`\n\`${CLI} <https-url>\` is shorthand for \`directory <url>\`.`);
+}
 
 if (cmd === undefined) {
-    console.log('usage: bun run cli.js <command> [args]');
-    console.log('try:   bun run cli.js help');
+    printHelp();
     process.exit(1);
 }
 
-switch (cmd) {
-    case 'directory':
-        if (!positionals[1]) { cmdHelp('directory'); process.exit(1); }
-        await cmdDirectory(env, positionals[1], strFlag(flags, 'name') || '');
-        break;
-    case 'list':
-        cmdList(env, strFlag(flags, 'type'));
-        break;
-    case 'tree':
-        cmdTree(env);
-        break;
-    case 'view':
-        if (!positionals[1]) { cmdHelp('view'); process.exit(1); }
-        await cmdView(env, positionals[1]);
-        break;
-    case 'raw':
-        if (!positionals[1]) { cmdHelp('raw'); process.exit(1); }
-        cmdRaw(env, positionals[1]);
-        break;
-    case 'nonce':
-        if (!positionals[1]) { cmdHelp('nonce'); process.exit(1); }
-        await cmdNonce(env, positionals[1]);
-        break;
-    case 'call':
-        if (!positionals[1] || !positionals[2]) { cmdHelp('call'); process.exit(1); }
-        await cmdCall(env, positionals[1], positionals[2], flags);
-        break;
-    case 'reload':
-        if (!positionals[1]) { cmdHelp('reload'); process.exit(1); }
-        await cmdCall(env, positionals[1], 'reload', flags);
-        break;
-    case 'clear':
-        cmdClear(env, !!flags.yes);
-        break;
-    case 'help':
-        cmdHelp(positionals[1]);
-        break;
-    default:
-        if (cmd.startsWith('http://') || cmd.startsWith('https://')) {
-            await cmdDirectory(env, cmd, strFlag(flags, 'name') || '');
-        } else {
-            console.error(`unknown command: ${cmd}`);
-            cmdHelp();
-            process.exit(1);
-        }
+const env = buildNodeEnv({statePath: flags.state});
+if (/^https?:\/\//.test(cmd)) {
+    await cmdDirectory(env, cmd, flags.name);
+} else {
+    const command = COMMANDS[cmd];
+    if (!command) {
+        console.error(`unknown command: ${cmd}`);
+        printHelp();
+        process.exit(1);
+    }
+    if (args.length < (command.args || 0)) die(`usage: ${CLI} ${command.usage}`);
+    await command.run(env);
 }

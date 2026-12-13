@@ -1,37 +1,36 @@
-import {clearStorage, getObject, listObjects} from "./storage.js";
-import {renderTreeview, setSelectedUrl} from "./nav.js";
+import {renderTreeview} from "./nav.js";
 import {buildBrowserEnv} from "./browserEnv.js";
 import {
-    getNoncePool, resetNoncePools, fromStored,
+    NoncePool, fromStored, formatIdentifier,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    buildProtected, signText, submitRequest, deleteObjectTree, objectTree,
+    buildProtected, signText, submitRequest, sendRequest, JOSE_HEADERS,
+    deleteObjectTree, objectTree,
 } from "./acme.js";
-import {buildCsrDer, derToPem} from "./csr.js";
+import {buildCsrDer} from "./csr.js";
+import {toPem} from "./encoding.js";
 import {
     supportedKeyTypes, generateKeyPair, importKeyPair, describeKeyPair, keyTypeOf, DEFAULT_KEY_TYPE,
 } from "./keys.js";
 
+/**
+ * @typedef {import("./acme.js").AcmeObject} AcmeObject
+ * @typedef {import("./acme.js").AcmeRequest} AcmeRequest
+ * @typedef {import("./storage.js").StoredObject} StoredObject
+ */
+
 const env = buildBrowserEnv();
+const store = env.objectStore;
+
+const poker = () => document.getElementById('poker');
+const poster = () => document.getElementById('poster');
 
 export function setup() {
-    // NoncePool.load is lazy; touching each directory's pool here primes the
-    // registry so listObjects already shows the correct names in the treeview.
-    for (const [, object] of listObjects()) {
-        if (object.type === 'nonces') {
-            getNoncePool(env, object.parent);
-        }
-    }
-    renderTreeview();
     initSplitters();
-    document.querySelector('button#new-directory').addEventListener('click', () => {
-        setSelectedUrl(null);
-        renderTreeview();
-        newDirectory();
-    });
-    const clearBtn = /** @type {HTMLElement} */ (document.querySelector('button#clear-storage'));
+    document.getElementById('new-directory').addEventListener('click', newDirectory);
+    const clearBtn = document.getElementById('clear-storage');
     clearBtn.addEventListener('click', () => {
-        const roots = Array.from(listObjects()).filter(([, o]) => !o.parent || !getObject(o.parent));
-        const keys = listKeyNames();
+        const roots = Array.from(store.list()).filter(([, o]) => !o.parent || !store.get(o.parent));
+        const keys = env.keyStore.list();
         const items = [
             ...roots.flatMap(([url]) => objectDeletePlan(url).items),
             ...keys.map((name) => ({kind: 'key', detail: name})),
@@ -43,67 +42,183 @@ export function setup() {
             confirmText: 'Clear',
         }, () => {
             for (const name of keys) env.keyStore.delete(name);
-            clearStorage();
-            resetNoncePools();
-            setSelectedUrl(null);
-            renderTreeview();
+            store.clear();
             newDirectory();
         });
     });
     newDirectory();
 }
 
-function div(...obj) {
-    let d = document.createElement('div')
-    d.replaceChildren(...obj)
-    return d
+// ---------------------------------------------------------------------------
+// Treeview
+// ---------------------------------------------------------------------------
+
+/** Tree ids for the key pages. Objects are keyed by URL, so these can't clash. */
+const KEYS_ID = 'keys:';
+const keyId = (/** @type {string} */ name) => `key:${name}`;
+
+/** Tree id of the page in the centre pane, if it has one. */
+let selected = null;
+
+/** Redraw the treeview; call after anything stored changes. */
+function renderTree() {
+    /** @type {import("./nav.js").TreeNode[]} */
+    const nodes = Array.from(store.list(), ([url, o]) => ({
+        id: url, parent: o.parent, label: o.name || shortLabel(url), title: url,
+        cls: `${o.type}Nav`, open: () => viewObject(url),
+    }));
+    // Keys live in the KeyStore and belong to no directory, so they get their own root.
+    nodes.push({id: KEYS_ID, parent: '', label: 'Keys', cls: 'keysNav', open: renderKeysPage});
+    for (const name of env.keyStore.list()) {
+        nodes.push({id: keyId(name), parent: KEYS_ID, label: name, cls: 'keyNav', open: () => renderKeyPage(name)});
+    }
+    renderTreeview(nodes, selected);
 }
 
-function element(tag, innerText) {
-    let e = document.createElement(tag);
-    e.innerText = innerText;
-    return e;
-}
-
-function copiable(value) {
-    let e = document.createElement('input');
-    e.type = 'text';
-    e.readOnly = true;
-    e.value = value;
-    e.className = 'copiable mono';
-    return e;
-}
-
-/** A titled block: h2 followed by its content, evenly spaced. */
-function section(title, ...nodes) {
-    const s = div(element('h2', title), ...nodes);
-    s.className = 'section';
-    return s;
+/** @param {string | null} id */
+function select(id) {
+    selected = id;
+    renderTree();
 }
 
 /**
- * Two-column label/value grid. Values may be strings or DOM nodes.
- * @param {Array<[string, string | Node]>} rows
+ * Unnamed objects are identified by URL; the last path segment is enough to
+ * tell siblings apart (the full URL is in the tooltip and on the page).
+ * @param {string} url
  */
-function fieldList(rows) {
-    const dl = document.createElement('dl');
-    dl.className = 'fields';
-    for (const [k, v] of rows) {
-        const dd = document.createElement('dd');
-        dd.append(v);
-        dl.append(element('dt', k), dd);
+function shortLabel(url) {
+    try {
+        return new URL(url).pathname.split('/').filter(Boolean).pop() || url;
+    } catch {
+        return url;
     }
-    return dl;
+}
+
+// ---------------------------------------------------------------------------
+// DOM helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Create an element, assign `props` to it, and append `children`.
+ * @template {keyof HTMLElementTagNameMap} K
+ * @param {K} tag
+ * @param {Partial<HTMLElementTagNameMap[K]>} [props]
+ * @param {...(Node | string)} children
+ * @returns {HTMLElementTagNameMap[K]}
+ */
+function el(tag, props = {}, ...children) {
+    const e = document.createElement(tag);
+    Object.assign(e, props);
+    e.append(...children);
+    return e;
+}
+
+/** @param {string} className @param {...(Node | string)} children */
+function div(className, ...children) {
+    return el('div', {className}, ...children);
+}
+
+/** @param {string} text @param {(e: MouseEvent) => void} onclick @param {string} [className] */
+function button(text, onclick, className = '') {
+    return el('button', {type: 'button', className, onclick}, text);
 }
 
 /** Navigation rendered as a link-styled button. */
-function linkButton(text, onClick) {
-    const b = element('button', text);
-    b.type = 'button';
-    b.className = 'linkBtn';
-    b.onclick = onClick;
-    return b;
+function linkButton(/** @type {string} */ text, /** @type {() => void} */ onclick) {
+    return button(text, onclick, 'linkBtn');
 }
+
+function option(/** @type {string} */ value, text = value) {
+    return el('option', {value}, text);
+}
+
+function hintText(/** @type {string} */ text) {
+    return el('p', {className: 'hint'}, text);
+}
+
+function errorText(/** @type {string} */ text) {
+    return el('p', {className: 'errorText'}, text);
+}
+
+function textarea(/** @type {string} */ className, value = '', readOnly = false) {
+    return el('textarea', {className, value, readOnly});
+}
+
+/** A titled block: h2 followed by its content, evenly spaced. */
+function section(/** @type {string} */ title, /** @type {Node[]} */ ...nodes) {
+    return div('section', el('h2', {}, title), ...nodes);
+}
+
+/**
+ * Two-column label/value grid.
+ * @param {Array<[string, string | Node]>} rows
+ */
+function fieldList(rows) {
+    return el('dl', {className: 'fields'}, ...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]));
+}
+
+/**
+ * A control under an uppercase field label. `grow` is for the textarea rows
+ * that share the composer's spare height.
+ * @param {string} name
+ * @param {HTMLElement} control
+ * @param {boolean} [grow]
+ */
+function labeled(name, control, grow = false) {
+    return div(grow ? 'field grow' : 'field', div('fieldLabel', name), control);
+}
+
+/** A form row: a <label> for `control`, then whatever goes under it. */
+function formRow(/** @type {string} */ labelText, /** @type {HTMLElement} */ control, /** @type {Node[]} */ ...rest) {
+    return div('inputWrapper', el('label', {htmlFor: control.id}, labelText), ...rest.length ? rest : [control]);
+}
+
+function textInput(/** @type {string} */ id, value = '', placeholder = '') {
+    return el('input', {type: 'text', id, value, placeholder});
+}
+
+function checkbox(/** @type {string} */ id, /** @type {string} */ labelText, /** @type {Node | string} */ beside) {
+    const box = el('input', {type: 'checkbox', id});
+    return {box, row: div('checkboxWrapper', el('label', {htmlFor: id}, labelText), div('', box, beside))};
+}
+
+/**
+ * A list of rows the user can add to and remove from.
+ * @template T
+ * @param {string} title
+ * @param {() => {elt: HTMLElement, getValue: () => T}} createRow
+ */
+function multi(title, createRow) {
+    /** @type {Map<HTMLElement, () => T>} */
+    const rows = new Map();
+    const list = el('ul', {className: 'multi-list'});
+    const add = button('Add', () => {
+        const {elt, getValue} = createRow();
+        const li = el('li', {className: 'multi-row'}, elt, button('Remove', () => {
+            li.remove();
+            rows.delete(li);
+        }, 'multi-remove danger'));
+        rows.set(li, getValue);
+        list.appendChild(li);
+    }, 'multi-add');
+    return {
+        elt: div('inputWrapper', el('p', {className: 'fieldLabel'}, title), list, add),
+        values: () => Array.from(rows.values(), (getValue) => getValue()),
+    };
+}
+
+/** Page title block on the left, the page's Delete button on the right. */
+function pageHead(/** @type {Node} */ title, /** @type {Node} */ del) {
+    return div('pageHead', title, del);
+}
+
+function plural(/** @type {number} */ n, /** @type {string} */ noun) {
+    return `${n} ${noun}${n === 1 ? '' : 's'}`;
+}
+
+// ---------------------------------------------------------------------------
+// Deleting
+// ---------------------------------------------------------------------------
 
 /**
  * @typedef {Object} DeletePlan
@@ -124,37 +239,22 @@ function linkButton(text, onClick) {
  * @param {() => void} onConfirm
  */
 function confirmPopover(anchor, plan, onConfirm) {
-    const pop = document.createElement('div');
-    pop.className = 'confirmPop';
-    pop.setAttribute('popover', 'auto');
-
-    const list = document.createElement('ul');
-    list.className = 'confirmList';
-    for (const item of plan.items) {
-        const li = document.createElement('li');
-        li.style.paddingLeft = `${(item.depth || 0) * 1}rem`;
-        const kind = element('span', item.kind);
-        kind.className = 'confirmKind';
-        li.append(kind, element('span', item.detail));
-        list.appendChild(li);
-    }
-
-    const go = element('button', plan.confirmText || 'Delete');
-    go.type = 'button';
-    go.className = 'danger solid';
-    go.disabled = true;
-    setTimeout(() => { go.disabled = false; }, 100);
-    go.onclick = () => {
+    const go = button(plan.confirmText || 'Delete', () => {
         pop.hidePopover();
         onConfirm();
-    };
-    const actions = div(go);
-    actions.className = 'btnRow';
+    }, 'danger solid');
+    go.disabled = true;
+    setTimeout(() => { go.disabled = false; }, 100);
 
-    pop.append(element('h2', plan.heading), list);
+    const list = el('ul', {className: 'confirmList'}, ...plan.items.map((item) => {
+        const li = el('li', {}, el('span', {className: 'confirmKind'}, item.kind), el('span', {}, item.detail));
+        li.style.paddingLeft = `${item.depth || 0}rem`;
+        return li;
+    }));
+    const pop = div('confirmPop', el('h2', {}, plan.heading), list);
+    pop.setAttribute('popover', 'auto');
     if (plan.note) pop.appendChild(hintText(plan.note));
-    pop.appendChild(actions);
-
+    pop.appendChild(div('btnRow', go));
     pop.addEventListener('toggle', (e) => {
         if (/** @type {ToggleEvent} */ (e).newState === 'closed') pop.remove();
     });
@@ -174,7 +274,7 @@ function confirmPopover(anchor, plan, onConfirm) {
 }
 
 /**
- * A delete control. Unless `plan` is omitted (single nonces: disposable), a
+ * A delete control. Unless `plan` is null (single nonces: disposable), a
  * click opens the confirmation popover rather than deleting.
  * @param {string} text - label; pass '✕' with `small` for the per-row form
  * @param {(() => DeletePlan) | null} plan - describes what would be deleted, evaluated at click time
@@ -182,53 +282,41 @@ function confirmPopover(anchor, plan, onConfirm) {
  * @param {{small?: boolean, title?: string}} [opts]
  */
 function deleteButton(text, plan, onDelete, opts = {}) {
-    const b = element('button', text);
-    b.type = 'button';
-    b.className = opts.small ? 'danger small' : 'danger';
-    b.title = opts.title || 'Delete';
-    b.onclick = (e) => {
+    const b = button(text, (e) => {
         e.stopPropagation();
         if (plan) confirmPopover(b, plan(), onDelete);
         else onDelete();
-    };
+    }, opts.small ? 'danger small' : 'danger');
+    b.title = opts.title || 'Delete';
     return b;
 }
 
-/** What deleting this object would remove: itself and everything under it. */
+/** What deleting this object would remove: itself and everything under it. @returns {DeletePlan} */
 function objectDeletePlan(/** @type {string} */ url) {
+    const kindOf = (/** @type {StoredObject} */ o) => o.type === 'nonces' ? 'nonce pool' : o.type;
     const tree = objectTree(env, url);
-    const items = tree.map(({object, depth}) => {
-        if (object.type === 'nonces') {
-            const n = (object.resource && object.resource.nonces || []).length;
-            return {kind: 'nonce pool', detail: `${n} nonce${n === 1 ? '' : 's'}`, depth};
-        }
-        return {kind: object.type, detail: object.name ? `${object.name} (${object.url})` : object.url, depth};
-    });
-    const root = tree.length ? tree[0].object : null;
-    const what = !root ? 'object' : (root.type === 'nonces' ? 'nonce pool' : root.type);
+    const items = tree.map(({object, depth}) => ({
+        kind: kindOf(object),
+        detail: object.type === 'nonces' ? plural(object.resource.nonces.length, 'nonce')
+            : object.name ? `${object.name} (${object.url})` : object.url,
+        depth,
+    }));
+    const what = tree.length ? kindOf(tree[0].object) : 'object';
     return {
         heading: items.length > 1 ? `Delete this ${what} and ${items.length - 1} beneath it?` : `Delete this ${what}?`,
         items,
     };
 }
 
-/** What deleting a key would remove, and who would be left unable to sign. */
+/** What deleting a key would remove, and who would be left unable to sign. @returns {DeletePlan} */
 function keyDeletePlan(/** @type {string} */ name) {
     const uses = keyUsage(name).length;
+    const lost = "The private key can't be recovered.";
     return {
         heading: `Delete key ${name}?`,
         items: [{kind: 'key', detail: name}],
-        note: uses
-            ? `Still used by ${uses} stored object${uses === 1 ? '' : 's'}, which won't be able to sign without it. The private key can't be recovered.`
-            : "The private key can't be recovered.",
+        note: uses ? `Still used by ${plural(uses, 'stored object')}, which won't be able to sign without it. ${lost}` : lost,
     };
-}
-
-/** Page title block on the left, the page's Delete button on the right. */
-function pageHead(/** @type {Node} */ title, /** @type {Node} */ del) {
-    const head = div(title, del);
-    head.className = 'pageHead';
-    return head;
 }
 
 /**
@@ -236,873 +324,317 @@ function pageHead(/** @type {Node} */ title, /** @type {Node} */ del) {
  * the Add Directory page if there isn't one).
  */
 function deleteObjectAndLeave(/** @type {string} */ url) {
-    const stored = getObject(url);
-    const parent = stored ? stored.parent : '';
+    const parent = store.get(url)?.parent;
     deleteObjectTree(env, url);
-    setSelectedUrl(null);
-    renderTreeview();
-    if (parent && getObject(parent)) viewObject(parent);
+    if (parent && store.get(parent)) viewObject(parent);
     else newDirectory();
 }
 
-function capitalize(/** @type {string} */ s) {
-    return s.charAt(0).toUpperCase() + s.slice(1);
-}
+// ---------------------------------------------------------------------------
+// Object pages
+// ---------------------------------------------------------------------------
 
-function label(id, text) {
-    let e = document.createElement('label');
-    e.htmlFor = id;
-    e.innerText = text;
-    return e;
-}
+/** Show a stored object in the centre pane, and its last exchange on the right. */
+async function viewObject(/** @type {string} */ url) {
+    const stored = store.get(url);
+    if (!stored) return;
+    select(url);
 
-function input(form, id, labelText, value) {
-    let inputElement = document.createElement('input');
-    inputElement.id = id;
-    inputElement.name = id;
-    inputElement.value = value;
-
-    let r = div(label(id, labelText), inputElement);
-    r.className = "inputWrapper";
-
-    form.appendChild(r)
-
-    return inputElement
-}
-
-function select(form, id, labelText, options) {
-    let selectElement = document.createElement('select');
-    selectElement.id = id;
-    selectElement.name = id;
-
-    for (const [val, text] of Object.entries(options)) {
-        let opt = document.createElement('option');
-        opt.value = val;
-        opt.text = text;
-        selectElement.appendChild(opt);
-    }
-
-    let r = div(label(id, labelText), selectElement);
-    r.className = "inputWrapper";
-
-    form.appendChild(r)
-
-    return selectElement
-}
-
-function multi(form, id, name, createRow) {
-    let multiList = document.createElement("ul");
-    multiList.id = id;
-    multiList.className = 'multi-list';
-
-    let rows = [];
-
-    const addRow = () => {
-        const li = document.createElement('li');
-        li.className = 'multi-row';
-
-        const rowData = createRow();
-        const rowElt = rowData.elt || rowData;
-        const getValue = rowData.getValue || (() => rowElt.value);
-
-        const removeButton = element('button', 'Remove');
-        removeButton.type = 'button';
-        removeButton.className = 'multi-remove danger';
-        removeButton.onclick = () => {
-            multiList.removeChild(li);
-            rows = rows.filter(r => r.li !== li);
-        };
-
-        li.appendChild(rowElt);
-        li.appendChild(removeButton);
-        multiList.appendChild(li);
-        rows.push({li, getValue});
-    };
-
-    const addButton = element('button', 'Add');
-    addButton.type = 'button';
-    addButton.className = 'multi-add';
-    addButton.onclick = addRow;
-
-    const heading = element('p', name);
-    heading.className = 'fieldLabel';
-    const container = div(heading, multiList, addButton);
-    container.className = "inputWrapper";
-    form.appendChild(container);
-
-    return {
-        elt: container,
-        values: function () {
-            return rows.map(r => r.getValue());
-        }
-    }
-}
-
-function checkbox(form, id, labelText, nextToCheckbox) {
-    let checkboxElement = document.createElement('input');
-    checkboxElement.id = id;
-    checkboxElement.name = id;
-    checkboxElement.type = 'checkbox';
-
-    let r = div(label(id, labelText), div(checkboxElement, nextToCheckbox));
-    r.className = "checkboxWrapper";
-
-    form.appendChild(r)
-
-    return checkboxElement;
-}
-
-function viewObject(url) {
-    const object = getObject(url);
-    if (object) renderObject(url, object);
-}
-
-/**
- * Generic renderer driven by AcmeObject methods. Used for account, order,
- * authorization, certificate. Directory and challenge have specialized renderers.
- * @param {import("./acme.js").AcmeObject} obj
- */
-function renderGeneric(obj) {
-    const d = div();
-    d.className = 'stack';
-    /** @type {Array<[string, string | Node]>} */
-    const fields = [...obj.displayFields()];
-    if (obj.type === 'account' && obj.stored.key) {
-        fields.push(['account key', keyLink(obj.stored.key)]);
-    }
-    if (obj.stored.csrKey) {
-        fields.push(['certificate key', keyLink(obj.stored.csrKey)]);
-    }
-    if (fields.length > 0) {
-        d.appendChild(fieldList(fields));
-    }
-    const kids = obj.children();
-    if (kids.length > 0) {
-        d.appendChild(section('Children', fieldList(kids.map((ch) => {
-            // The resource still names a child after we've deleted our copy of it.
-            if (!getObject(ch.url)) return [ch.label, `${ch.url} (not stored)`];
-            const row = div(
-                linkButton(ch.url, () => viewObject(ch.url)),
-                deleteButton('✕', () => objectDeletePlan(ch.url), () => {
-                    deleteObjectTree(env, ch.url);
-                    renderTreeview();
-                    viewObject(obj.url);
-                }, {small: true, title: `Delete this ${ch.label} and everything under it`}),
-            );
-            row.className = 'btnRow';
-            return [ch.label, row];
-        }))));
-    }
-    const methods = obj.methodNames();
-    if (methods.length > 0) {
-        const row = div();
-        row.className = 'btnRow';
-        for (const m of methods) {
-            const btn = element('button', m);
-            btn.type = 'button';
-            btn.className = 'method';
-            if (obj.methodEnabled(m)) {
-                btn.onclick = () => dispatchObjectMethod(obj, m);
-            } else {
-                btn.disabled = true;
-            }
-            row.appendChild(btn);
-        }
-        d.appendChild(section('Methods', row));
-    }
-    return d;
-}
-
-/**
- * @param {import("./acme.js").AcmeObject} obj
- * @param {string} method
- */
-function dispatchObjectMethod(obj, method) {
-    if (obj instanceof AcmeDirectory) {
-        runMethod(method, obj.stored, undefined);
-        return;
-    }
-    if (obj.type === 'account') {
-        const directoryStored = getObject(obj.directoryUrl);
-        if (directoryStored) {
-            runMethod(method, directoryStored, {kid: obj.url, key: obj.keyName});
-        }
-        return;
-    }
-    if (obj instanceof AcmeOrder && method === 'finalize') {
-        runFinalizeOrder(obj.url, obj.stored);
-        return;
-    }
-    if (obj instanceof AcmeChallenge && method === 'respond') {
-        renderRequester({
-            title: 'Respond to challenge',
-            keepCentre: true,
-            url: obj.url,
-            type: obj.type,
-            parent: obj.parent,
-            name: obj.stored.name,
-            keyName: obj.keyName || '',
-            kid: obj.accountUrl || '',
-            directoryUrl: obj.directoryUrl || obj.parent,
-            buildForm: () => () => ({}),
-        });
-        return;
-    }
-}
-
-/**
- * Renders a challenge: generic header + per-type instructions panel.
- * @param {AcmeChallenge} ch
- */
-async function renderChallenge(ch) {
-    const d = renderGeneric(ch);
-    const items = await ch.instructions();
-    if (items.length > 0) {
-        const sec = section('Instructions');
-        for (const item of items) {
-            if (item.text !== undefined) {
-                const p = element('p', item.text);
-                p.className = 'hint';
-                sec.appendChild(p);
-            }
-            if (item.copiable !== undefined) sec.appendChild(copiable(item.copiable));
-        }
-        d.appendChild(sec);
-    }
-    return d;
-}
-
-/**
- * Certificate-specific body: PEM textarea (not synthetic JSON) plus any
- * alternate chain URLs advertised via RFC 8555 §7.4.2 Link headers.
- * @param {AcmeCertificate} cert
- */
-function renderCertificateBody(cert) {
-    const d = div();
-    d.className = 'stack';
-
-    const pemArea = document.createElement('textarea');
-    pemArea.className = 'rawObject';
-    pemArea.value = cert.resource?.pem ?? '';
-    d.appendChild(section('PEM', pemArea));
-
-    const alts = cert.alternateLinks();
-    if (alts.length > 0) {
-        const list = document.createElement('ul');
-        list.className = 'linkList';
-        for (const altUrl of alts) {
-            const li = document.createElement('li');
-            li.appendChild(linkButton(altUrl, () => openAlternateChain(cert, altUrl)));
-            list.appendChild(li);
-        }
-        d.appendChild(section('Alternate Chains', list));
-    }
-
-    return d;
-}
-
-/**
- * Navigate to an alternate-chain URL, creating a stub certificate object
- * parented to the same order if it doesn't exist yet. The user can then click
- * Reload to POST-as-GET the alternate chain.
- * @param {AcmeCertificate} cert
- * @param {string} altUrl
- */
-function openAlternateChain(cert, altUrl) {
-    if (!env.objectStore.get(altUrl)) {
-        env.objectStore.put({
-            url: altUrl, type: 'certificate', name: 'alternate',
-            parent: cert.parent, resource: null, key: cert.keyName,
-        });
-        renderTreeview();
-    }
-    viewObject(altUrl);
-}
-
-function renderNonces(url, object) {
-    const directoryUrl = object.parent;
-    const pool = getNoncePool(env, directoryUrl);
-    if (pool.entries.length === 0) {
-        const empty = element('p', 'No nonces in the pool. Use newNonce on the directory to fetch one.');
-        empty.className = 'hint';
-        return empty;
-    }
-    let list = document.createElement('ul');
-    list.className = 'nonceList';
-    pool.entries.forEach((item) => {
-        let li = document.createElement('li');
-        li.className = 'nonceRow';
-
-        let nonceText = element('span', item.nonce);
-        nonceText.className = 'nonceValue mono';
-
-        let timeText = element('span', item.timestamp ? new Date(item.timestamp).toLocaleString() : 'unknown time');
-        timeText.className = 'nonceTime';
-
-        const del = deleteButton('✕', null, () => {
-            pool.delete(item.nonce);
-            renderTreeview();
-            renderNoncePage(url);
-        }, {small: true, title: 'Delete nonce'});
-
-        li.append(nonceText, timeText, del);
-        list.appendChild(li);
-    });
-    return list;
-}
-
-/**
- * Centre pane for a directory's nonce pool: header, a newNonce button and the
- * list. Leaves the right-hand panel alone so it can be redrawn after a
- * newNonce response without hiding that response.
- * @param {string} url - the pool's synthetic storage URL
- */
-function renderNoncePage(url) {
-    const object = getObject(url);
-    if (!object) return;
-    const directory = getObject(object.parent);
-
-    const title = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
-    title.className = 'objHeader';
-    const head = pageHead(title, deleteButton('Delete', () => objectDeletePlan(url),
-        () => deleteObjectAndLeave(url), {title: 'Delete every nonce in this pool'}));
-
-    const newBtn = element('button', 'newNonce');
-    newBtn.type = 'button';
-    newBtn.className = 'method';
-    if (directory && directory.resource && directory.resource.newNonce) {
-        newBtn.onclick = () => openNewNonceRequester(directory, undefined, () => {
-            // Only redraw if the user is still looking at this pool.
-            if (document.querySelector('.noncesNav.selected')) renderNoncePage(url);
-        });
-    } else {
-        newBtn.disabled = true;
-    }
-    const row = div(newBtn);
-    row.className = 'btnRow';
-
-    document.getElementById('poker').replaceChildren(head, row, renderNonces(url, object));
-}
-
-/**
- * Compose the directory's newNonce request. Unauthenticated and nothing to
- * store: the Replay-Nonce header of the response lands in the pool.
- * @param {import("./storage.js").StoredObject} directory
- * @param {{kid: string, key: string}} [signer]
- * @param {() => void} [afterSubmit]
- */
-function openNewNonceRequester(directory, signer, afterSubmit) {
-    renderRequester({
-        title: 'Run newNonce',
-        keepCentre: true,
-        url: directory.resource.newNonce,
-        type: null,
-        parent: directory.url,
-        keyName: (signer && signer.key) || '',
-        kid: (signer && signer.kid) || '',
-        directoryUrl: directory.url,
-        authenticated: false,
-        method: 'HEAD',
-        buildForm: () => () => '',
-        afterSubmit,
-    });
-}
-
-// View an object. Will dispatch to the correct view* function based on type
-export async function renderObject(url, object) {
-    setSelectedUrl(url);
-    renderTreeview();
-    const poker = document.getElementById('poker');
-
-    if (object.type === 'nonces') {
+    if (stored.type === 'nonces') {
         renderNoncePage(url);
         hidePoster();
         return;
     }
 
-    let text = capitalize(object.type);
-    if (object.name !== '') {
-        text = `${object.name} ${text}`
-    }
-    const titleBlock = div(element('h1', text), objUrl(url));
-    titleBlock.className = 'objHeader';
-    const header = pageHead(titleBlock, deleteButton('Delete', () => objectDeletePlan(url),
-        () => deleteObjectAndLeave(url), {title: `Delete this ${object.type} and everything under it`}));
+    const obj = fromStored(stored, env);
+    const type = obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
+    const head = pageHead(
+        div('objHeader', el('h1', {}, obj.name ? `${obj.name} ${type}` : type), objUrl(url)),
+        deleteButton('Delete', () => objectDeletePlan(url), () => deleteObjectAndLeave(url),
+            {title: `Delete this ${obj.type} and everything under it`}));
+    const reload = div('btnRow', button('Reload', () => openMethod(obj, 'reload')));
 
-    const obj = fromStored(object, env);
-
-    let reloadBtn = element('button', 'Reload');
-    reloadBtn.type = 'button';
-    reloadBtn.onclick = () => openReloadRequester(obj);
-
-    const reloadRow = div(reloadBtn);
-    reloadRow.className = 'btnRow';
-
-    if (!object.resource) {
-        let msg = element('p', 'Resource not yet fetched. Reload it to fetch.');
-        msg.className = 'hint';
-        poker.replaceChildren(header, reloadRow, msg);
+    if (!obj.resource) {
+        poker().replaceChildren(head, reload, hintText('Not fetched yet.'));
+        hidePoster();
         return;
     }
 
-    let resource;
+    const body = renderGeneric(obj);
     if (obj instanceof AcmeChallenge) {
-        resource = await renderChallenge(obj);
-    } else {
-        resource = renderGeneric(obj);
+        const items = await obj.instructions();
+        if (selected !== url) return; // the user moved on while we were hashing
+        if (items.length > 0) {
+            body.appendChild(section('Instructions', ...items.map((item) =>
+                item.copiable !== undefined
+                    ? el('input', {type: 'text', readOnly: true, value: item.copiable, className: 'copiable mono'})
+                    : hintText(item.text))));
+        }
     }
+    const raw = obj instanceof AcmeCertificate
+        ? section('PEM', textarea('rawObject', obj.resource.pem ?? ''))
+        : section('Resource JSON', textarea('rawObject', JSON.stringify(obj.resource, null, 2)));
 
-    let rawBlock;
-    if (obj instanceof AcmeCertificate) {
-        rawBlock = renderCertificateBody(obj);
-    } else {
-        const raw = document.createElement('textarea');
-        raw.className = 'rawObject';
-        raw.value = JSON.stringify(object.resource, null, 2);
-        rawBlock = section('Resource JSON', raw);
-    }
-
-    poker.replaceChildren(header, reloadRow, resource, rawBlock);
-
-    showLastExchangeForObject(url);
+    poker().replaceChildren(head, reload, body, raw);
+    showLastExchange(obj.stored);
 }
 
 /** The object's URL, shown under the page title. */
 function objUrl(/** @type {string} */ url) {
-    const e = element('pre', url);
-    e.className = 'objUrl';
-    return e;
+    return el('pre', {className: 'objUrl'}, url);
 }
 
 /**
- * Compose a reload of this object in the right-hand panel: a signed
- * POST-as-GET for ACME resources, a plain GET for the directory. Nothing is
- * sent until the user presses Submit there.
- * @param {import("./acme.js").AcmeObject} obj
+ * The part of an object's page every type shares, driven by the AcmeObject:
+ * its fields, its children and its methods.
+ * @param {AcmeObject} obj
  */
-function openReloadRequester(obj) {
-    const isDirectory = obj instanceof AcmeDirectory;
+function renderGeneric(obj) {
+    const d = div('stack');
+
+    /** @type {Array<[string, string | Node]>} */
+    const fields = [...obj.displayFields()];
+    if (obj.type === 'account' && obj.keyName) fields.push(['account key', keyLink(obj.keyName)]);
+    if (obj.stored.csrKey) fields.push(['certificate key', keyLink(obj.stored.csrKey)]);
+    if (fields.length > 0) d.appendChild(fieldList(fields));
+
+    const kids = obj.children();
+    if (kids.length > 0) {
+        d.appendChild(section('Children', fieldList(kids.map((ch) => {
+            // The resource still names a child after we've deleted our copy of it.
+            if (!store.get(ch.url)) return [ch.label, `${ch.url} (not stored)`];
+            return [ch.label, div('btnRow',
+                linkButton(ch.url, () => viewObject(ch.url)),
+                deleteButton('✕', () => objectDeletePlan(ch.url), () => {
+                    deleteObjectTree(env, ch.url);
+                    viewObject(obj.url);
+                }, {small: true, title: `Delete this ${ch.label} and everything under it`}))];
+        }))));
+    }
+
+    const methods = obj.methodNames();
+    if (methods.length > 0) {
+        d.appendChild(section('Methods', div('btnRow', ...methods.map((m) => {
+            const b = button(m, () => openMethod(obj, m), 'method');
+            b.disabled = !obj.methodEnabled(m);
+            return b;
+        }))));
+    }
+    return d;
+}
+
+/**
+ * A directory's nonce pool. Leaves the right-hand panel alone so the page can
+ * be redrawn under a newNonce response without hiding it.
+ * @param {string} url - the pool's storage URL
+ */
+function renderNoncePage(url) {
+    const object = store.get(url);
+    if (!object) return;
+    const pool = new NoncePool(env, object.parent);
+    const directory = store.get(object.parent);
+
+    const head = pageHead(
+        div('objHeader', el('h1', {}, 'Nonce Pool'), objUrl(object.parent)),
+        deleteButton('Delete', () => objectDeletePlan(url), () => deleteObjectAndLeave(url),
+            {title: 'Delete every nonce in this pool'}));
+
+    const newBtn = button('newNonce', () => openMethod(new AcmeDirectory(directory, env), 'newNonce'), 'method');
+    newBtn.disabled = !directory?.resource?.newNonce;
+
+    const entries = pool.entries;
+    const list = entries.length === 0
+        ? hintText('No nonces in the pool.')
+        : el('ul', {className: 'nonceList'}, ...entries.map(({nonce, timestamp}) => el('li', {className: 'nonceRow'},
+            el('span', {className: 'nonceValue mono'}, nonce),
+            el('span', {className: 'nonceTime'}, timestamp ? new Date(timestamp).toLocaleString() : 'unknown time'),
+            deleteButton('✕', null, () => {
+                pool.delete(nonce);
+                renderTree();
+                renderNoncePage(url);
+            }, {small: true, title: 'Delete nonce'}))));
+
+    poker().replaceChildren(head, div('btnRow', newBtn), list);
+}
+
+// ---------------------------------------------------------------------------
+// Opening requests
+// ---------------------------------------------------------------------------
+
+/**
+ * What a centre-pane form can do to the composer beside it.
+ * @typedef {Object} FormCtx
+ * @property {(name: string) => void} setKey - choose the signing key (e.g. one the form just generated)
+ * @property {((name: string) => void) | null} onKeyChange - set by a form that mirrors the signing key
+ * @property {((url: string) => void) | null} onStored - set by a form with something to record on the stored reply
+ */
+
+/**
+ * Builds a method's form into `form` and returns a function yielding the payload.
+ * @typedef {(form: HTMLFormElement, obj: AcmeObject, ctx: FormCtx) => () => any} FormBuilder
+ */
+
+/** Methods whose payload has a form. The rest start from the request's own payload. @type {Record<string, FormBuilder>} */
+const FORMS = {
+    newAccount: newAccountForm,
+    newOrder: newOrderForm,
+    finalize: finalizeForm,
+};
+
+/**
+ * Open one of an object's methods in the composer. Nothing is sent until the
+ * user presses Submit there.
+ * @param {AcmeObject} obj
+ * @param {string} method
+ */
+function openMethod(obj, method) {
+    const form = FORMS[method];
     renderRequester({
-        title: `Reload ${obj.type}`,
-        keepCentre: true,
-        url: obj.url,
-        type: obj.type,
-        parent: obj.parent,
-        name: obj.stored.name,
-        keyName: obj.keyName || '',
-        kid: obj.accountUrl || '',
-        directoryUrl: obj.directoryUrl || (isDirectory ? obj.url : obj.parent),
-        authenticated: !isDirectory,
-        buildForm: () => () => '',
-        postProcess: (resource, targetUrl) => obj.postReload(resource, targetUrl),
+        title: method === 'reload' ? `Reload ${obj.type}` : `Run ${method}`,
+        request: obj.request(method),
+        buildForm: form && ((f, ctx) => form(f, obj, ctx)),
     });
 }
 
-function goButton(id, label, onClick) {
-    let go = document.createElement('button');
-    go.type = 'button';
-    go.id = id;
-    go.className = 'go';
-    go.innerText = label;
-    go.onclick = onClick;
-    return go;
-}
-
-// Add Directory composes a plain GET of the directory URL. Like every other
-// request it is only sent when the user presses Submit in the composer.
+/** Add Directory is a reload of a directory we don't have yet, at a URL the form supplies. */
 function newDirectory() {
-    /** @type {HTMLInputElement} */ let name;
-    /** @type {HTMLInputElement} */ let urlInput;
+    select(null);
+    const name = textInput('name', "Let's Encrypt Staging");
+    const url = textInput('directory-url', "https://acme-staging-v02.api.letsencrypt.org/directory");
+    url.className = 'mono';
+    const blank = new AcmeDirectory({url: url.value, type: 'directory', name: '', parent: '', resource: null}, env);
     renderRequester({
         title: 'Add Directory',
-        url: '',
-        getUrl: () => urlInput.value,
-        type: 'directory',
-        parent: '',
+        request: blank.request('reload'),
+        getUrl: () => url.value,
         getName: () => name.value,
-        keyName: '',
-        kid: '',
-        directoryUrl: '',
-        getDirectoryUrl: () => urlInput.value,
-        authenticated: false,
         buildForm: (f) => {
-            name = input(f, 'name', 'Name', "Let's Encrypt Staging");
-            urlInput = input(f, 'directory-url', 'URL', "https://acme-staging-v02.api.letsencrypt.org/directory");
-            urlInput.className = 'mono';
+            f.append(formRow('Name', name), formRow('URL', url));
             return () => '';
         },
     });
 }
 
-// New Account. RFC 8555 Section 7.3
-function newAccountForm(f, directory, ctx) {
-    // Account key: an existing stored key, or a new one. Mirrors the composer's
-    // "Signing key" dropdown; the two are kept in step.
-    const NEW_KEY = '\u0000new';
-    const keySel = document.createElement('select');
-    keySel.id = 'account-key';
-    const gen = newKeyFields('key');
-    const genBtn = element('button', 'Generate key');
-    genBtn.type = 'button';
-    const genStatus = hintText('');
-    const fillKeyOptions = (/** @type {string} */ selected) => {
-        keySel.replaceChildren();
-        const fresh = document.createElement('option');
-        fresh.value = NEW_KEY;
-        fresh.text = 'New key…';
-        keySel.add(fresh);
-        for (const name of env.keyStore.list()) {
-            const opt = document.createElement('option');
-            opt.value = opt.text = name;
-            keySel.add(opt);
-        }
-        keySel.value = selected;
-        if (keySel.value !== selected) keySel.value = NEW_KEY;
-        gen.elt.hidden = genBtn.hidden = keySel.value !== NEW_KEY;
-    };
-    fillKeyOptions(NEW_KEY);
-    keySel.addEventListener('change', () => {
-        fillKeyOptions(keySel.value);
-        ctx.setKey(keySel.value === NEW_KEY ? '' : keySel.value);
-    });
-    // Picking a key in the composer shows here too.
-    ctx.onKeyChange = (name) => fillKeyOptions(name === '' ? NEW_KEY : name);
+/** New Account. RFC 8555 §7.3. @type {FormBuilder} */
+function newAccountForm(f, obj, ctx) {
+    const meta = obj.directory?.resource?.meta || {};
 
-    genBtn.onclick = async () => {
+    // The account key mirrors the composer's "Signing key"; the two are kept in step.
+    const picker = keyPicker('account-key', 'key');
+    const status = hintText('');
+    const genBtn = button('Generate key', async () => {
         genBtn.disabled = true;
         try {
-            const name = await gen.create();
-            gen.reset();
-            fillKeyOptions(name);
-            ctx.setKey(name);
-            genStatus.innerText = '';
+            ctx.setKey(await picker.resolve());
+            status.innerText = '';
         } catch (e) {
-            genStatus.innerText = `${e.message || e}`;
+            status.innerText = `${e.message || e}`;
         } finally {
             genBtn.disabled = false;
         }
-    };
-    const genRow = div(keySel, gen.elt, genBtn);
-    genRow.className = 'multi-row';
-    const keyWrap = div(label('account-key', 'Account key'), genRow, genStatus);
-    keyWrap.className = 'inputWrapper';
-    f.appendChild(keyWrap);
-
-    const contact = multi(f, 'contact', 'Contacts (optional)', () => {
-        const i = document.createElement('input');
-        i.type = 'text';
-        i.placeholder = 'mailto:admin@example.com';
-        return i;
     });
+    picker.onChange = () => { genBtn.hidden = picker.value !== ''; };
+    picker.select.addEventListener('change', () => ctx.setKey(picker.value));
+    ctx.onKeyChange = picker.choose;
+    picker.row.appendChild(genBtn);
 
-    let tosLink = element('a', 'Terms of Service');
-    tosLink.href = directory.resource?.meta?.termsOfService;
-    const tosAgreed = checkbox(f, 'tosAgreed', 'Agree to Terms of Service', tosLink);
+    const contact = multi('Contacts (optional)', () => {
+        const elt = textInput('', '', 'mailto:admin@example.com');
+        return {elt, getValue: () => elt.value};
+    });
+    const tos = checkbox('tosAgreed', 'Agree to Terms of Service',
+        meta.termsOfService ? el('a', {href: meta.termsOfService, target: '_blank'}, 'Terms of Service') : '');
+    const existing = checkbox('onlyReturnExisting', 'Only return existing', 'Look up the account for this key');
 
-    const onlyReturnExisting = checkbox(f, 'onlyReturnExisting', 'Only return existing', 'Don\'t create a new account: Look up by account key');
-
-    // Warn that EAB isn't implemented if required
-    if (directory.resource?.meta?.externalAccountRequired) {
-        f.appendChild(element('p', "⚠️ External Account Binding is required, but not implemented."));
+    f.append(formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row);
+    if (meta.externalAccountRequired) {
+        f.appendChild(el('p', {className: 'warnText'}, 'External Account Binding is required, but not implemented.'));
     }
 
     return () => ({
-        termsOfServiceAgreed: tosAgreed.checked,
+        termsOfServiceAgreed: tos.box.checked,
         contact: contact.values(),
-        onlyReturnExisting: onlyReturnExisting.checked ? true : undefined,
+        onlyReturnExisting: existing.box.checked ? true : undefined,
     });
 }
 
-function newOrderForm(f, directory) {
-    let profiles = directory.resource?.meta?.profiles;
-    let profileSelect = null;
-    if (profiles) {
-        let options = {'': 'Default (None)'};
-        for (const p of Object.keys(profiles)) {
-            options[p] = p;
-        }
-        profileSelect = select(f, 'profile', 'Profile (optional)', options);
-    }
+/** New Order. RFC 8555 §7.4. @type {FormBuilder} */
+function newOrderForm(f, obj) {
+    const profiles = Object.keys(obj.directory?.resource?.meta?.profiles || {});
+    const profile = el('select', {id: 'profile'}, option('', 'Default (None)'), ...profiles.map((p) => option(p)));
+    if (profiles.length > 0) f.appendChild(formRow('Profile (optional)', profile));
 
-    const identifiers = multi(f, 'identifiers', 'Identifiers', () => {
-        const type = document.createElement('select');
-        const dns = document.createElement('option');
-        dns.text = 'dns';
-        dns.value = 'dns';
-        type.add(dns);
-        const ip = document.createElement('option');
-        ip.text = 'ip';
-        ip.value = 'ip';
-        type.add(ip);
-
-        const val = document.createElement('input');
-        val.type = 'text';
-        val.placeholder = 'example.com';
-
-        const elt = div(type, val);
-        elt.className = 'multi-fields';
-
-        return {
-            elt,
-            getValue: () => {
-                return {
-                    type: type.value,
-                    value: val.value
-                }
-            }
-        }
+    const identifiers = multi('Identifiers', () => {
+        const type = el('select', {}, option('dns'), option('ip'));
+        const value = textInput('', '', 'example.com');
+        return {elt: div('multi-fields', type, value), getValue: () => ({type: type.value, value: value.value})};
     });
+    const notBefore = el('input', {type: 'datetime-local', id: 'notBefore'});
+    const notAfter = el('input', {type: 'datetime-local', id: 'notAfter'});
+    f.append(identifiers.elt, formRow('Not Before (optional)', notBefore), formRow('Not After (optional)', notAfter));
 
-    const notBefore = input(f, 'notBefore', 'Not Before (optional)', '');
-    notBefore.type = 'datetime-local';
-    const notAfter = input(f, 'notAfter', 'Not After (optional)', '');
-    notAfter.type = 'datetime-local';
-
-    return () => {
-        const msg = {
-            identifiers: identifiers.values(),
-        };
-
-        if (profileSelect && profileSelect.value) {
-            msg.profile = profileSelect.value;
-        }
-
-        if (notBefore.value) {
-            msg.notBefore = new Date(notBefore.value).toISOString();
-        }
-
-        if (notAfter.value) {
-            msg.notAfter = new Date(notAfter.value).toISOString();
-        }
-
-        return msg;
-    };
+    const isoTime = (/** @type {HTMLInputElement} */ input) => input.value ? new Date(input.value).toISOString() : undefined;
+    return () => ({
+        identifiers: identifiers.values(),
+        profile: profile.value || undefined,
+        notBefore: isoTime(notBefore),
+        notAfter: isoTime(notAfter),
+    });
 }
 
-
-function newAuthzForm(f, directory) {
-    f.appendChild(element('p', "Where did you even find a server that supports this?"));
-    return () => ({});
-}
-
-function revokeCert(f, directory, kidInput) {
-    f.appendChild(element('p', "TODO: Implement me."));
-
-    const useKID = checkbox(f, 'useKID', 'Use KID', 'we need to allow providing a key for revoking with a key');
-
-    return () => {
-        return {
-            msg: {},
-            kid: useKID.checked ? kidInput.value : null,
-        }
-    }
-}
-
-function keyChange(f, directory) {
-    f.appendChild(element('p', "TODO: Implement me."));
-    return () => {
-        return {
-            msg: {},
-        }
-    }
-}
-
-function renewalInfo(f, url) {
-    f.appendChild(element('p', "TODO: Implement me."));
-}
-
-function runFinalizeOrder(url, object) {
-    const kid = findAccountUrl(url);
-    const NEW_KEY = '\u0000new';
+/** Finalize an order with a CSR: pasted in, or generated here from a stored key. @type {FormBuilder} */
+function finalizeForm(f, order, ctx) {
+    /** @type {Array<{type: string, value: string}>} */
+    const identifiers = order.resource.identifiers || [];
     /** Name of the stored key that signed the CSR now in the form, if we made it. */
     let csrKeyName = null;
 
-    renderRequester({
-        title: 'Run finalize',
-        url: object.resource.finalize,
-        type: 'order',
-        parent: object.parent,
-        keyName: object.key || '',
-        kid,
-        directoryUrl: findDirectoryUrl(url),
-        buildForm: (f) => {
-            /** @type {Array<{type: string, value: string}>} */
-            const identifiers = (object.resource && object.resource.identifiers) || [];
+    const picker = keyPicker('csr-key', 'cert',
+        (name) => name === order.keyName ? `${name} (the account key)` : name);
+    const csrInput = textarea('rawObject');
+    csrInput.id = 'csr-input';
+    csrInput.placeholder = '-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----';
+    // A CSR typed or pasted by hand isn't known to be from one of our keys.
+    csrInput.addEventListener('input', () => { csrKeyName = null; });
 
-            // Certificate key: an existing stored key, or a new one.
-            const keySel = document.createElement('select');
-            keySel.id = 'csr-key';
-            const gen = newKeyFields('cert');
-            const fillKeyOptions = (/** @type {string} */ selected) => {
-                keySel.replaceChildren();
-                const fresh = document.createElement('option');
-                fresh.value = NEW_KEY;
-                fresh.text = 'New key…';
-                keySel.add(fresh);
-                for (const name of env.keyStore.list()) {
-                    const opt = document.createElement('option');
-                    opt.value = name;
-                    opt.text = name === object.key ? `${name} (the account key)` : name;
-                    keySel.add(opt);
-                }
-                keySel.value = selected;
-                gen.elt.hidden = keySel.value !== NEW_KEY;
-            };
-            fillKeyOptions(NEW_KEY);
-            keySel.addEventListener('change', () => { gen.elt.hidden = keySel.value !== NEW_KEY; });
-
-            const csrInput = document.createElement('textarea');
-            csrInput.id = 'csr-input';
-            csrInput.placeholder = '-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----';
-            csrInput.className = 'rawObject';
-            // A CSR typed or pasted by hand isn't known to be from one of our keys.
-            csrInput.addEventListener('input', (e) => { if (e.isTrusted) csrKeyName = null; });
-
-            const genBtn = element('button', 'Generate CSR');
-            genBtn.type = 'button';
-            const genStatus = hintText(identifiers.length
-                ? `Will cover: ${identifiers.map(i => `${i.type}:${i.value}`).join(', ')}`
-                : 'This order has no identifiers to put in a CSR.');
-            if (identifiers.length === 0) genBtn.disabled = true;
-
-            genBtn.onclick = async () => {
-                genBtn.disabled = true;
-                try {
-                    let name = keySel.value;
-                    if (name === NEW_KEY) {
-                        genStatus.innerText = 'Generating key…';
-                        name = await gen.create();
-                        gen.reset();
-                        fillKeyOptions(name);
-                    }
-                    const pair = await env.keyStore.get(name);
-                    if (!pair) throw new Error(`key ${name} not found`);
-                    const der = await buildCsrDer(env.subtle, pair, identifiers);
-                    csrInput.value = derToPem(der, 'CERTIFICATE REQUEST');
-                    // Let the composer rebuild the live payload and signature.
-                    csrInput.dispatchEvent(new Event('input', {bubbles: true}));
-                    csrKeyName = name;
-                    genStatus.innerText = `CSR signed with ${name} (${keyTypeOf(pair.privateKey).label}).`
-                        + (name === object.key ? ' That is the account key: expect the CA to reject it.' : '');
-                } catch (e) {
-                    genStatus.innerText = `Could not generate the CSR: ${e.message || e}`;
-                } finally {
-                    genBtn.disabled = identifiers.length === 0;
-                }
-            };
-
-            const keyRow = div(keySel, gen.elt, genBtn);
-            keyRow.className = 'multi-row';
-            const keyWrap = div(label('csr-key', 'Certificate key'), keyRow, genStatus);
-            keyWrap.className = 'inputWrapper';
-
-            const csrWrap = div(label('csr-input', 'CSR (PEM or Base64url-encoded DER)'), csrInput);
-            csrWrap.className = 'inputWrapper';
-            f.append(keyWrap, csrWrap);
-            return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
-        },
-        postProcess: (resource, targetUrl) => {
-            new AcmeOrder({...object, key: undefined, url: targetUrl}, env)
-                .postReload(resource, targetUrl);
-            // Remember which key the certificate will be for (shown on the key's page).
-            const stored = env.objectStore.get(targetUrl);
-            if (stored && csrKeyName) env.objectStore.put({...stored, csrKey: csrKeyName});
-        },
+    const status = hintText(identifiers.length
+        ? `Will cover: ${identifiers.map(formatIdentifier).join(', ')}`
+        : 'This order has no identifiers to put in a CSR.');
+    const genBtn = button('Generate CSR', async () => {
+        genBtn.disabled = true;
+        try {
+            const name = await picker.resolve();
+            const pair = await env.keyStore.get(name);
+            if (!pair) throw new Error(`key ${name} not found`);
+            csrInput.value = toPem(await buildCsrDer(env.subtle, pair, identifiers), 'CERTIFICATE REQUEST');
+            // Let the composer rebuild the payload and signature.
+            csrInput.dispatchEvent(new Event('input', {bubbles: true}));
+            csrKeyName = name;
+            status.innerText = `CSR signed with ${name} (${keyTypeOf(pair.privateKey).label}).`
+                + (name === order.keyName ? ' That is the account key: expect the CA to reject it.' : '');
+        } catch (e) {
+            status.innerText = `Could not generate the CSR: ${e.message || e}`;
+        } finally {
+            genBtn.disabled = false;
+        }
     });
-}
+    genBtn.disabled = identifiers.length === 0;
+    picker.row.appendChild(genBtn);
 
-function runMethod(method, directory, signer) {
-    const h1 = element('h1', `Run ${method}`);
-    let f = document.createElement('form');
+    f.append(
+        formRow('Certificate key', picker.select, picker.row, status),
+        formRow('CSR (PEM or Base64url-encoded DER)', csrInput));
 
-    if (method === 'newNonce') {
-        openNewNonceRequester(directory, signer);
-        return;
-    }
-    if (method === 'revokeCert' || method === 'keyChange' || method === 'renewalInfo') {
-        f.appendChild(element('p', 'TODO: Implement me.'));
-        hidePoster();
-        document.getElementById('poker').replaceChildren(h1, f);
-        return;
-    }
-
-    const accountUrl = (signer && signer.kid) || '';
-    const initialKey = (signer && signer.key) || '';
-
-    if (method === 'newAccount') {
-        renderRequester({
-            title: `Run ${method}`,
-            url: directory.resource.newAccount,
-            type: 'account',
-            parent: directory.url,
-            keyName: initialKey,
-            kid: '', // newAccount embeds JWK; KID empty means kid=null
-            directoryUrl: directory.url,
-            buildForm: (form, ctx) => newAccountForm(form, directory, ctx),
-        });
-        return;
-    }
-
-    if (method === 'newOrder') {
-        renderRequester({
-            title: `Run ${method}`,
-            url: directory.resource.newOrder,
-            type: 'order',
-            parent: accountUrl,
-            keyName: initialKey,
-            kid: accountUrl,
-            directoryUrl: directory.url,
-            buildForm: (form) => newOrderForm(form, directory),
-            postProcess: (resource, targetUrl) => {
-                if (Array.isArray(resource.authorizations)) {
-                    for (const authzUrl of resource.authorizations) {
-                        if (env.objectStore.get(authzUrl)) continue;
-                        env.objectStore.put({
-                            url: authzUrl, type: 'authorization', name: '',
-                            parent: targetUrl, resource: null, key: initialKey,
-                        });
-                    }
-                }
-                if (resource.certificate && !env.objectStore.get(resource.certificate)) {
-                    env.objectStore.put({
-                        url: resource.certificate, type: 'certificate', name: '',
-                        parent: targetUrl, resource: null, key: initialKey,
-                    });
-                }
-            },
-        });
-        return;
-    }
-
-    if (method === 'newAuthz') {
-        renderRequester({
-            title: `Run ${method}`,
-            url: directory.resource.newAuthz,
-            type: 'authorization',
-            parent: accountUrl,
-            keyName: initialKey,
-            kid: accountUrl,
-            directoryUrl: directory.url,
-            buildForm: (form) => newAuthzForm(form, directory),
-        });
-        return;
-    }
-
-    document.getElementById('poker').replaceChildren(h1, 'Unknown? How did you get here?');
+    // Remember which key the certificate will be for (shown on the key's page).
+    ctx.onStored = (url) => {
+        if (csrKeyName) store.put({...store.get(url), csrKey: csrKeyName});
+    };
+    return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
 }
 
 // ---------------------------------------------------------------------------
 // Keys
 // ---------------------------------------------------------------------------
-
-/** Treeview ids for the key pages. Real objects are keyed by URL, so these can't clash. */
-export const KEYS_ID = 'keys:';
-export const keyId = (/** @type {string} */ name) => `key:${name}`;
-
-/** Names of every stored key, for the treeview. */
-export function listKeyNames() {
-    return env.keyStore.list();
-}
 
 /** First unused name of the form `${prefix}${n}`. */
 function nextKeyName(/** @type {string} */ prefix) {
@@ -1118,47 +650,12 @@ function keyLink(/** @type {string} */ name) {
 
 /** A <select> of the key types this browser can generate, filled in asynchronously. */
 function keyTypeSelect() {
-    const sel = document.createElement('select');
-    sel.title = 'Key type';
+    const sel = el('select', {title: 'Key type'});
     supportedKeyTypes(env.subtle).then((types) => {
-        for (const t of types) {
-            const opt = document.createElement('option');
-            opt.value = t.id;
-            opt.text = t.label;
-            sel.add(opt);
-        }
+        sel.append(...types.map((t) => option(t.id, t.label)));
         sel.value = DEFAULT_KEY_TYPE;
     });
     return sel;
-}
-
-/**
- * Name + key type inputs for making a new key. Shared by the Keys page, the
- * newAccount form and the finalize (CSR) form.
- * @param {string} prefix - default names are `${prefix}1`, `${prefix}2`, …
- */
-function newKeyFields(prefix) {
-    const nameInput = document.createElement('input');
-    nameInput.type = 'text';
-    nameInput.placeholder = 'key name';
-    nameInput.title = 'Key name';
-    nameInput.value = nextKeyName(prefix);
-    const typeSel = keyTypeSelect();
-    const elt = div(nameInput, typeSel);
-    elt.className = 'multi-fields';
-    return {
-        elt,
-        nameInput,
-        reset: () => { nameInput.value = nextKeyName(prefix); },
-        /** Generate and store the key; resolves to its name. */
-        create: async () => {
-            const name = checkNewKeyName(nameInput.value);
-            const pair = await generateKeyPair(env.subtle, typeSel.value || DEFAULT_KEY_TYPE);
-            await env.keyStore.put(name, pair);
-            renderTreeview();
-            return name;
-        },
-    };
 }
 
 /** Validate a name for a key about to be stored; returns it trimmed. */
@@ -1169,6 +666,59 @@ function checkNewKeyName(/** @type {string} */ raw) {
     return name;
 }
 
+/** Generate a key and store it under a new name. */
+async function createKey(/** @type {string} */ rawName, /** @type {string} */ typeId) {
+    const name = checkNewKeyName(rawName);
+    await env.keyStore.put(name, await generateKeyPair(env.subtle, typeId || DEFAULT_KEY_TYPE));
+    renderTree();
+    return name;
+}
+
+const NEW_KEY = '\u0000new';
+
+/**
+ * Choose a stored key or make a new one: a <select> of the stored keys plus
+ * "New key…", which reveals name and type inputs. Nothing is generated until
+ * `resolve()` is called.
+ * @param {string} id - id for the <select>
+ * @param {string} prefix - new keys are suggested the names `${prefix}1`, `${prefix}2`, …
+ * @param {(name: string) => string} [optionText]
+ */
+function keyPicker(id, prefix, optionText = (name) => name) {
+    const sel = el('select', {id});
+    const nameInput = el('input', {type: 'text', placeholder: 'key name', title: 'Key name', value: nextKeyName(prefix)});
+    const typeSel = keyTypeSelect();
+    const newFields = div('multi-fields', nameInput, typeSel);
+    const picker = {
+        select: sel,
+        /** The select and the new-key inputs, side by side. */
+        row: div('multi-row', sel, newFields),
+        /** Called whenever the choice changes, by the user or by `choose`. */
+        onChange: () => {},
+        /** Name of the chosen stored key; '' while "New key…" is chosen. */
+        get value() { return sel.value === NEW_KEY ? '' : sel.value; },
+        /** Refill from the key store and choose `name` ("New key…" if there is no such key). */
+        choose(/** @type {string} */ name) {
+            const names = env.keyStore.list();
+            sel.replaceChildren(option(NEW_KEY, 'New key…'), ...names.map((n) => option(n, optionText(n))));
+            sel.value = names.includes(name) ? name : NEW_KEY;
+            newFields.hidden = sel.value !== NEW_KEY;
+            picker.onChange();
+        },
+        /** The chosen key's name, generating and storing it first if it is a new one. */
+        async resolve() {
+            if (picker.value !== '') return picker.value;
+            const name = await createKey(nameInput.value, typeSel.value);
+            nameInput.value = nextKeyName(prefix);
+            picker.choose(name);
+            return name;
+        },
+    };
+    sel.addEventListener('change', () => picker.choose(sel.value));
+    picker.choose('');
+    return picker;
+}
+
 /**
  * What a key has been used for: the accounts it signs for, and the orders
  * whose CSR it signed (shown as the certificate once there is one).
@@ -1176,30 +726,30 @@ function checkNewKeyName(/** @type {string} */ raw) {
  * @returns {Array<[string, string]>} [label, url] pairs
  */
 function keyUsage(name) {
+    const objects = Array.from(store.list(), ([, o]) => o);
     /** @type {Array<[string, string]>} */
-    const out = [];
-    for (const [url, o] of listObjects()) {
-        if (o.type === 'account' && o.key === name) out.push(['account', url]);
-    }
-    for (const [url, o] of listObjects()) {
+    const out = objects.filter((o) => o.type === 'account' && o.key === name).map((o) => ['account', o.url]);
+    for (const o of objects) {
         if (o.type !== 'order' || o.csrKey !== name) continue;
-        const certUrl = o.resource && o.resource.certificate;
-        if (certUrl && getObject(certUrl)) out.push(['certificate', certUrl]);
-        else out.push(['order (no certificate yet)', url]);
+        const certUrl = o.resource?.certificate;
+        if (certUrl && store.get(certUrl)) out.push(['certificate', certUrl]);
+        else out.push(['order (no certificate yet)', o.url]);
     }
     return out;
 }
 
+function deleteKey(/** @type {string} */ name) {
+    env.keyStore.delete(name);
+    renderKeysPage();
+}
+
 /** The Keys overview: every stored key, plus a form to generate or import one. */
-export async function renderKeysPage() {
-    setSelectedUrl(KEYS_ID);
-    renderTreeview();
+async function renderKeysPage() {
+    select(KEYS_ID);
     hidePoster();
 
-    const names = env.keyStore.list();
-    const list = document.createElement('ul');
-    list.className = 'linkList';
-    for (const name of names) {
+    const rows = [];
+    for (const name of env.keyStore.list()) {
         let what;
         try {
             what = keyTypeOf((await env.keyStore.get(name)).privateKey).label;
@@ -1207,93 +757,67 @@ export async function renderKeysPage() {
             what = `unreadable: ${e.message || e}`;
         }
         const uses = keyUsage(name).length;
-        const row = div(
+        rows.push(el('li', {}, div('btnRow',
             keyLink(name),
-            hintText(uses ? `${what}, ${uses} use${uses === 1 ? '' : 's'}` : `${what}, unused`),
-            deleteButton('✕', () => keyDeletePlan(name), () => {
-                env.keyStore.delete(name);
-                renderKeysPage();
-            }, {small: true, title: `Delete key ${name}`}),
-        );
-        row.className = 'btnRow';
-        const li = document.createElement('li');
-        li.appendChild(row);
-        list.appendChild(li);
+            hintText(`${what}, ${uses ? plural(uses, 'use') : 'unused'}`),
+            deleteButton('✕', () => keyDeletePlan(name), () => deleteKey(name), {small: true, title: `Delete key ${name}`}))));
     }
-    const listBlock = names.length ? list : hintText('No keys yet.');
+    const list = rows.length ? el('ul', {className: 'linkList'}, ...rows) : hintText('No keys yet.');
 
-    // ---- Add key: generate or import ----
-    const form = document.createElement('form');
-    const nameInput = input(form, 'key-name', 'Name', nextKeyName('key'));
-
-    let importing = false;
-    const genBtn = element('button', 'Generate');
-    genBtn.type = 'button';
-    const impBtn = element('button', 'Import');
-    impBtn.type = 'button';
-    const modeToggle = div(genBtn, impBtn);
-    modeToggle.className = 'segmented';
-    const modeRow = div(modeToggle);
-    modeRow.className = 'btnRow';
-    form.appendChild(modeRow);
-
+    // Add key: generate one, or import a pasted one.
+    const nameInput = textInput('key-name', nextKeyName('key'));
     const typeSel = keyTypeSelect();
     typeSel.id = 'key-type';
-    const typeWrap = div(label('key-type', 'Key type'), typeSel);
-    typeWrap.className = 'inputWrapper';
-
-    const importArea = document.createElement('textarea');
+    const typeRow = formRow('Key type', typeSel);
+    const importArea = textarea('short');
     importArea.id = 'key-import';
-    importArea.className = 'short';
     importArea.placeholder = '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n\nor a private JWK: {"kty": ...}';
-    const importWrap = div(label('key-import', 'Private key (PKCS#8 PEM or JWK)'), importArea);
-    importWrap.className = 'inputWrapper';
-    form.append(typeWrap, importWrap);
+    const importRow = formRow('Private key (PKCS#8 PEM or JWK)', importArea);
 
-    const applyMode = () => {
+    let importing = false;
+    const setMode = (/** @type {boolean} */ imp) => {
+        importing = imp;
         genBtn.classList.toggle('active', !importing);
         impBtn.classList.toggle('active', importing);
-        typeWrap.hidden = importing;
-        importWrap.hidden = !importing;
+        typeRow.hidden = importing;
+        importRow.hidden = !importing;
     };
-    genBtn.onclick = () => { importing = false; applyMode(); };
-    impBtn.onclick = () => { importing = true; applyMode(); };
-    applyMode();
+    const genBtn = button('Generate', () => setMode(false));
+    const impBtn = button('Import', () => setMode(true));
+    setMode(false);
 
     const status = hintText('');
-    const addBtn = goButton('add-key', 'Add key', async () => {
+    const addBtn = button('Add key', async () => {
         addBtn.disabled = true;
         status.className = 'hint';
         status.innerText = importing ? 'Importing…' : 'Generating…';
         try {
-            const name = checkNewKeyName(nameInput.value);
-            const pair = importing
-                ? await importKeyPair(env.subtle, importArea.value)
-                : await generateKeyPair(env.subtle, typeSel.value || DEFAULT_KEY_TYPE);
-            await env.keyStore.put(name, pair);
+            let name;
+            if (importing) {
+                name = checkNewKeyName(nameInput.value);
+                await env.keyStore.put(name, await importKeyPair(env.subtle, importArea.value));
+            } else {
+                name = await createKey(nameInput.value, typeSel.value);
+            }
             renderKeyPage(name);
         } catch (e) {
             status.className = 'errorText';
             status.innerText = `${e.message || e}`;
             addBtn.disabled = false;
         }
-    });
-    form.append(addBtn, status);
+    }, 'go');
 
-    document.getElementById('poker').replaceChildren(
-        element('h1', 'Keys'), listBlock, section('Add key', form));
+    const form = el('form', {},
+        formRow('Name', nameInput), div('btnRow', div('segmented', genBtn, impBtn)), typeRow, importRow, addBtn, status);
+    poker().replaceChildren(el('h1', {}, 'Keys'), list, section('Add key', form));
 }
 
 /** One key: its type and fingerprint, what it's been used for, and exports. */
-export async function renderKeyPage(/** @type {string} */ name) {
-    setSelectedUrl(keyId(name));
-    renderTreeview();
+async function renderKeyPage(/** @type {string} */ name) {
+    select(keyId(name));
     hidePoster();
-    const poker = document.getElementById('poker');
-    const h1 = pageHead(element('h1', `${name} Key`), deleteButton('Delete', () => keyDeletePlan(name), () => {
-        env.keyStore.delete(name);
-        renderKeysPage();
-    }, {title: `Delete key ${name}`}));
+    const head = pageHead(el('h1', {}, `${name} Key`),
+        deleteButton('Delete', () => keyDeletePlan(name), () => deleteKey(name), {title: `Delete key ${name}`}));
 
     let info;
     try {
@@ -1301,122 +825,105 @@ export async function renderKeyPage(/** @type {string} */ name) {
         if (!pair) throw new Error('no such key');
         info = await describeKeyPair(env.subtle, pair);
     } catch (e) {
-        const err = element('p', `Could not load this key: ${e.message || e}`);
-        err.className = 'errorText';
-        poker.replaceChildren(h1, err);
+        poker().replaceChildren(head, errorText(`Could not load this key: ${e.message || e}`));
         return;
     }
-
-    const fields = fieldList([
-        ['type', info.type.label],
-        ['JWS alg', info.type.jwsAlg],
-        ['thumbprint', info.thumbprint],
-    ]);
 
     const uses = keyUsage(name);
     const usage = section('Used for', uses.length
         ? fieldList(uses.map(([what, url]) => [what, linkButton(url, () => viewObject(url))]))
         : hintText('Not used for any account or certificate yet.'));
 
-    const pubArea = document.createElement('textarea');
-    pubArea.className = 'short';
-    pubArea.readOnly = true;
-    pubArea.value = JSON.stringify(info.publicJwk, null, 2);
-
     // Exports: the private key only appears when asked for.
-    const exportArea = document.createElement('textarea');
-    exportArea.className = 'short';
-    exportArea.readOnly = true;
+    const exportArea = textarea('short', '', true);
     exportArea.hidden = true;
-    const exportRow = div();
-    exportRow.className = 'btnRow';
-    for (const [text, value] of /** @type {Array<[string, string]>} */ ([
+    const exports = /** @type {Array<[string, string]>} */ ([
         ['Private key (PEM)', info.privatePem],
         ['Private key (JWK)', JSON.stringify(info.privateJwk, null, 2)],
         ['Public key (PEM)', info.publicPem],
-    ])) {
-        const b = element('button', text);
-        b.type = 'button';
-        b.onclick = () => {
-            exportArea.value = value;
-            exportArea.hidden = false;
-        };
-        exportRow.appendChild(b);
-    }
+    ]).map(([text, value]) => button(text, () => {
+        exportArea.value = value;
+        exportArea.hidden = false;
+    }));
 
-    poker.replaceChildren(
-        h1, fields, usage,
-        section('Public key (JWK)', pubArea),
-        section('Export', exportRow, exportArea),
+    poker().replaceChildren(
+        head,
+        fieldList([['type', info.type.label], ['JWS alg', info.type.jwsAlg], ['thumbprint', info.thumbprint]]),
+        usage,
+        section('Public key (JWK)', textarea('short', JSON.stringify(info.publicJwk, null, 2), true)),
+        section('Export', div('btnRow', ...exports), exportArea),
     );
 }
 
 // ---------------------------------------------------------------------------
-// Requester + Poster
+// The right-hand panel: composer and last exchange
 // ---------------------------------------------------------------------------
 
-/**
- * @typedef {Object} RequesterCfg
- * @property {string} title
- * @property {string} url - initial target URL
- * @property {() => string} [getUrl] - when the centre form owns the URL (Add Directory)
- * @property {string | null} type - storage type; null sends without storing a resource
- * @property {string} parent
- * @property {string} [name]
- * @property {() => string} [getName] - when the centre form owns the name
- * @property {string} keyName
- * @property {string} kid - empty string means kid=null (embed JWK)
- * @property {string} directoryUrl
- * @property {() => string} [getDirectoryUrl]
- * @property {boolean} [authenticated] - initial mode; defaults to true (signed JWS)
- * @property {string} [method] - initial method when unauthenticated; defaults to GET
- * @property {boolean} [keepCentre] - request has no form: leave the centre pane as it is
- * @property {(form: HTMLFormElement, ctx: {setKey: (name: string) => void, onKeyChange: ((name: string) => void) | null}) => () => any} buildForm
- * @property {(resource: any, targetUrl: string) => void} [postProcess]
- * @property {() => void} [afterSubmit] - called after any response that doesn't navigate away
- */
-
-/**
- * Wire up the column splitters so the user can drag the dividers. Each
- * `.splitter` element names the target column to resize and which side it
- * sits on. Dragging adjusts the target's width in pixels.
- */
-function initSplitters() {
-    document.querySelectorAll('.splitter').forEach((sp) => {
-        sp.addEventListener('mousedown', (/** @type {Event} */ ev) => {
-            const e = /** @type {MouseEvent} */ (ev);
-            const targetId = /** @type {HTMLElement} */ (sp).dataset.resizes;
-            const side = /** @type {HTMLElement} */ (sp).dataset.side;
-            if (!targetId) return;
-            const target = document.getElementById(targetId);
-            if (!target) return;
-
-            e.preventDefault();
-            sp.classList.add('dragging');
-            const startX = e.clientX;
-            const startWidth = target.offsetWidth;
-
-            function onMove(/** @type {MouseEvent} */ mv) {
-                const dx = mv.clientX - startX;
-                // 'left' side splitter shrinks/grows the target leftward.
-                const newWidth = side === 'right' ? startWidth - dx : startWidth + dx;
-                target.style.width = `${Math.max(120, newWidth)}px`;
-            }
-            function onUp() {
-                sp.classList.remove('dragging');
-                document.removeEventListener('mousemove', onMove);
-                document.removeEventListener('mouseup', onUp);
-            }
-            document.addEventListener('mousemove', onMove);
-            document.addEventListener('mouseup', onUp);
-        });
-    });
+function hidePoster() {
+    poster().hidden = true;
+    poster().replaceChildren();
 }
 
-function hidePoster() {
-    const p = document.getElementById('poster');
-    p.hidden = true;
-    p.replaceChildren();
+/**
+ * Fill the right-hand panel: a title row with a close button, then Request and
+ * Response tabs over the two panes.
+ * @param {string} title
+ * @param {HTMLElement} reqPane
+ * @param {HTMLElement} respPane
+ * @returns {(which: 'req' | 'resp') => void} switches tab
+ */
+function showPoster(title, reqPane, respPane) {
+    const activate = (/** @type {'req' | 'resp'} */ which) => {
+        reqTab.classList.toggle('active', which === 'req');
+        respTab.classList.toggle('active', which === 'resp');
+        reqPane.hidden = which !== 'req';
+        respPane.hidden = which !== 'resp';
+    };
+    const reqTab = button('Request', () => activate('req'), 'tabBtn');
+    const respTab = button('Response', () => activate('resp'), 'tabBtn');
+    const close = button('✕', hidePoster, 'posterClose');
+    close.title = 'Close';
+    poster().replaceChildren(
+        div('posterHead', el('h2', {}, title), close), div('tabBar', reqTab, respTab), reqPane, respPane);
+    poster().hidden = false;
+    return activate;
+}
+
+/** Pretty-print a JSON body if it parses, else return it as it is. */
+function prettyBody(/** @type {string} */ body) {
+    try {
+        return JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+        return body;
+    }
+}
+
+function headerLines(/** @type {Array<[string, string]>} */ headers) {
+    return el('pre', {}, headers.map(([k, v]) => `${k}: ${v}`).join('\n'));
+}
+
+/** Status, headers and body of a response. @param {import("./storage.js").HttpResponseRecord} resp */
+function responseView(resp) {
+    const ok = resp.status >= 200 && resp.status < 300;
+    return [
+        labeled('Status', el('p', {className: ok ? 'statusOk' : 'statusErr'}, `${resp.status} ${resp.statusText}`)),
+        labeled('Headers', headerLines(resp.headers)),
+        labeled('Body', el('pre', {}, prettyBody(resp.body))),
+    ];
+}
+
+/** The stored object's last HTTP exchange, if it has one, in the right-hand panel. */
+function showLastExchange(/** @type {StoredObject} */ stored) {
+    const {lastRequest: req, lastResponse: resp} = stored;
+    if (!req || !resp) {
+        hidePoster();
+        return;
+    }
+    const reqPane = div('tabPane',
+        labeled('Request Line', el('pre', {}, `${req.method} ${req.url}`)),
+        labeled('Headers', headerLines(Object.entries(req.headers))),
+        labeled('Body', el('pre', {}, prettyBody(req.body))));
+    showPoster('Last exchange', reqPane, div('tabPane', ...responseView(resp)))('resp');
 }
 
 /**
@@ -1426,16 +933,24 @@ function hidePoster() {
  */
 let autoNonce = true;
 
-const BAD_NONCE = 'urn:ietf:params:acme:error:badNonce';
-
 /** @param {import("./storage.js").HttpResponseRecord} resp */
 function isBadNonce(resp) {
     try {
-        return JSON.parse(resp.body).type === BAD_NONCE;
+        return JSON.parse(resp.body).type === 'urn:ietf:params:acme:error:badNonce';
     } catch {
         return false;
     }
 }
+
+/**
+ * @typedef {Object} RequesterCfg
+ * @property {string} title
+ * @property {AcmeRequest} request - what to compose, as the object describes it
+ * @property {(form: HTMLFormElement, ctx: FormCtx) => () => any} [buildForm] - a centre-pane form for the
+ *   payload, returning a function that yields it; without one the centre pane stays as it is
+ * @property {() => string} [getUrl] - when the form owns the URL (Add Directory)
+ * @property {() => string} [getName] - when the form owns the stored object's name
+ */
 
 /**
  * Open a request in the composer (right-hand panel). Every request the UI can
@@ -1451,143 +966,75 @@ function isBadNonce(resp) {
  * @param {RequesterCfg} cfg
  */
 function renderRequester(cfg) {
-    const dirUrl = () => cfg.getDirectoryUrl ? cfg.getDirectoryUrl() : cfg.directoryUrl;
+    const {request} = cfg;
 
     // ---- centre pane: the form only edits the payload ----
-    const form = document.createElement('form');
-    // Lets a form hand a key it just generated to the composer, built below.
-    const ctx = {
-        setKey: (/** @type {string} */ _name) => {},
-        /** @type {((name: string) => void) | null} set by a form that mirrors the key choice */
-        onKeyChange: null,
-    };
-    const getMsg = cfg.buildForm(form, ctx);
-    if (!cfg.keepCentre) {
-        document.getElementById('poker').replaceChildren(element('h1', cfg.title), form);
-    }
+    const form = el('form');
+    /** @type {FormCtx} */
+    const ctx = {setKey: () => {}, onKeyChange: null, onStored: null};
+    const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
+    if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
     // ---- right pane: composer ----
-    const poster = document.getElementById('poster');
-    poster.hidden = false;
-
-    const reqTab = makeTabBtn('Request');
-    const respTab = makeTabBtn('Response');
-    const tabBar = div(reqTab, respTab);
-    tabBar.className = 'tabBar';
-
-    const reqPane = document.createElement('div');
-    reqPane.className = 'tabPane composer';
-    const respPane = document.createElement('div');
-    respPane.className = 'tabPane';
-    respPane.hidden = true;
-    respPane.appendChild(hintText('Nothing sent yet.'));
-
-    function activate(/** @type {'req'|'resp'} */ which) {
-        reqTab.classList.toggle('active', which === 'req');
-        respTab.classList.toggle('active', which === 'resp');
-        reqPane.hidden = which !== 'req';
-        respPane.hidden = which !== 'resp';
-    }
-    reqTab.onclick = () => activate('req');
-    respTab.onclick = () => activate('resp');
-    activate('req');
-
     // Mode: signed JWS, or a plain unauthenticated request.
-    let authenticated = cfg.authenticated !== false;
-    let plainMethod = cfg.method || 'GET';
-    const authBtn = element('button', 'Authenticated');
-    authBtn.type = 'button';
-    const unauthBtn = element('button', 'Unauthenticated');
-    unauthBtn.type = 'button';
-    const modeToggle = div(authBtn, unauthBtn);
-    modeToggle.className = 'segmented';
+    let authenticated = request.authenticated;
+    let plainMethod = request.authenticated ? 'GET' : request.method;
+    const authBtn = button('Authenticated', () => setMode(true));
+    const unauthBtn = button('Unauthenticated', () => setMode(false));
+    const methodSelect = el('select', {title: 'HTTP method'}, option('GET'), option('HEAD'), option('POST'));
 
-    const methodSelect = document.createElement('select');
-    methodSelect.title = 'HTTP method';
-    for (const m of ['GET', 'HEAD', 'POST']) {
-        const opt = document.createElement('option');
-        opt.value = opt.text = m;
-        methodSelect.add(opt);
-    }
-    const modeRow = div(modeToggle, methodSelect);
-    modeRow.className = 'btnRow';
+    const urlInput = textInput('', cfg.getUrl ? cfg.getUrl() : request.url);
+    // A directory is its own directory; everything else already knows which it belongs to.
+    const dirUrl = () => request.type === 'directory' ? urlInput.value : request.directoryUrl;
+    const pool = () => new NoncePool(env, dirUrl());
 
-    const urlInput = document.createElement('input');
-    urlInput.type = 'text';
-    urlInput.value = cfg.getUrl ? cfg.getUrl() : cfg.url;
-
-    const keySelect = document.createElement('select');
-    /** Offer every stored key; `selected` wins if it exists, else nothing is chosen. */
-    const refreshKeyOptions = (/** @type {string} */ selected) => {
+    const keySelect = el('select');
+    /** Offer every stored key; `chosen` wins if it exists, else nothing is chosen. */
+    const refreshKeyOptions = (/** @type {string} */ chosen) => {
         const names = env.keyStore.list();
-        keySelect.replaceChildren();
-        if (!names.includes(selected)) {
-            const none = document.createElement('option');
-            none.value = '';
-            none.text = names.length ? 'choose a key…' : 'no keys yet';
-            keySelect.add(none);
+        keySelect.replaceChildren(...names.map((n) => option(n)));
+        if (!names.includes(chosen)) {
+            keySelect.prepend(option('', names.length ? 'choose a key…' : 'no keys yet'));
+            chosen = '';
         }
-        for (const name of names) {
-            const opt = document.createElement('option');
-            opt.value = opt.text = name;
-            keySelect.add(opt);
-        }
-        keySelect.value = names.includes(selected) ? selected : '';
+        keySelect.value = chosen;
     };
-    refreshKeyOptions(cfg.keyName);
-    const kidInput = document.createElement('input');
-    kidInput.type = 'text';
-    kidInput.value = cfg.kid;
-    kidInput.placeholder = 'empty: embed the public JWK';
-    const keyRow = div(labeled('Signing key', keySelect), labeled('Key ID (account URL)', kidInput));
-    keyRow.className = 'fieldRow';
+    refreshKeyOptions(request.key);
+    const kidInput = textInput('', request.kid ?? '', 'empty: embed the public JWK');
+    const keyRow = div('fieldRow', labeled('Signing key', keySelect), labeled('Key ID (account URL)', kidInput));
 
-    const autoBox = document.createElement('input');
-    autoBox.type = 'checkbox';
-    autoBox.id = 'auto-nonce';
-    autoBox.checked = autoNonce;
-    const autoLabel = label('auto-nonce', 'Automatic nonce');
-    autoLabel.className = 'checkLabel';
-    const autoWrap = div(autoBox, autoLabel);
-    autoWrap.className = 'btnRow';
-    const nonceLabel = element('div', 'Nonce');
-    nonceLabel.className = 'fieldLabel';
-    const nonceHead = div(nonceLabel, autoWrap);
-    nonceHead.className = 'fieldHead';
-    const nonceInput = document.createElement('input');
-    nonceInput.type = 'text';
+    const autoBox = el('input', {type: 'checkbox', id: 'auto-nonce', checked: autoNonce});
+    const nonceInput = textInput('');
     nonceInput.setAttribute('list', 'nonce-options');
-    nonceInput.placeholder = 'pick from the pool or type one';
-    const nonceOptions = document.createElement('datalist');
-    nonceOptions.id = 'nonce-options';
+    const nonceOptions = el('datalist', {id: 'nonce-options'});
     const nonceHint = hintText('');
-    const nonceField = div(nonceHead, nonceInput, nonceOptions, nonceHint);
-    nonceField.className = 'field';
+    const nonceField = div('field',
+        div('fieldHead', div('fieldLabel', 'Nonce'),
+            div('btnRow', autoBox, el('label', {htmlFor: 'auto-nonce', className: 'checkLabel'}, 'Automatic nonce'))),
+        nonceInput, nonceOptions, nonceHint);
 
-    const notice = document.createElement('div');
-    notice.className = 'notice';
+    const notice = div('notice');
     notice.hidden = true;
 
-    const payloadArea = document.createElement('textarea');
-    const protectedArea = document.createElement('textarea');
-    const signedArea = document.createElement('textarea');
+    const payloadArea = el('textarea');
+    const protectedArea = el('textarea');
+    const signedArea = el('textarea');
     const payloadField = labeled('Payload', payloadArea, true);
     const protectedField = labeled('Protected Header', protectedArea, true);
     const signedField = labeled('Signed JWS', signedArea, true);
 
-    const body = div(
-        modeRow, labeled('URL', urlInput), keyRow, nonceField, notice,
-        payloadField, protectedField, signedField,
-    );
-    body.className = 'composerBody';
-
-    const submitBtn = goButton('submit', 'Submit', () => doSubmit());
+    const submitBtn = button('Submit', () => doSubmit(), 'go');
     const submitHint = hintText('');
-    const footer = div(submitBtn, submitHint);
-    footer.className = 'composerFooter';
 
-    reqPane.append(body, footer);
-    poster.replaceChildren(posterHead(cfg.title), tabBar, reqPane, respPane);
+    const reqPane = div('tabPane composer',
+        div('composerBody',
+            div('btnRow', div('segmented', authBtn, unauthBtn), methodSelect),
+            labeled('URL', urlInput), keyRow, nonceField, notice,
+            payloadField, protectedField, signedField),
+        div('composerFooter', submitBtn, submitHint));
+    const respPane = div('tabPane', hintText('Nothing sent yet.'));
+    const activate = showPoster(cfg.title, reqPane, respPane);
+    activate('req');
 
     // ---- state ----
     let busy = false;
@@ -1618,25 +1065,29 @@ function renderRequester(cfg) {
         updateSubmit();
     }
 
+    function setMode(/** @type {boolean} */ auth) {
+        authenticated = auth;
+        applyMode();
+        if (auth) pickNonce();
+    }
+
     function applyNonceMode() {
         nonceInput.readOnly = autoNonce;
         nonceInput.placeholder = autoNonce ? '' : 'pick from the pool or type one';
     }
 
     function refreshNonceOptions() {
-        nonceOptions.replaceChildren();
-        for (const entry of getNoncePool(env, dirUrl()).entries) {
-            const opt = document.createElement('option');
-            opt.value = entry.nonce;
-            if (entry.timestamp) opt.label = new Date(entry.timestamp).toLocaleTimeString();
-            nonceOptions.appendChild(opt);
-        }
+        nonceOptions.replaceChildren(...pool().entries.map(({nonce, timestamp}) => {
+            const opt = option(nonce, '');
+            if (timestamp) opt.label = new Date(timestamp).toLocaleTimeString();
+            return opt;
+        }));
     }
 
     /** Centre form -> Payload. */
     function syncPayloadFromForm() {
-        const msg = getMsg();
-        payloadArea.value = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
+        const payload = getPayload();
+        payloadArea.value = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
     }
 
     /** URL / key / Key ID / nonce -> Protected Header, then re-sign. */
@@ -1664,7 +1115,7 @@ function renderRequester(cfg) {
             } catch (e) {
                 if (seq !== protectedSeq) return;
                 protectedArea.value = '';
-                signError = `Could not build the protected header: ${e}`;
+                signError = `Could not build the protected header: ${e.message || e}`;
             }
         }
         await resign();
@@ -1693,44 +1144,37 @@ function renderRequester(cfg) {
         } catch (e) {
             if (seq !== signSeq) return;
             signedArea.value = '';
-            signError = `Could not sign: ${e}`;
+            signError = `Could not sign: ${e.message || e}`;
         }
         updateSubmit();
     }
 
     /**
-     * Automatic nonce: use one from the pool, or fetch one with newNonce if
-     * the pool is empty. The nonce stays in the pool until the request is
-     * actually submitted. Manual: leave whatever the user picked or typed.
+     * Automatic nonce: use the newest in the pool, fetching one with newNonce
+     * first if the pool is empty. The nonce stays in the pool until the
+     * request is submitted. Manual: leave whatever the user picked or typed.
      */
     async function pickNonce() {
         if (!authenticated) return;
-        refreshNonceOptions();
+        nonceHint.innerText = '';
         if (autoNonce) {
-            const pool = getNoncePool(env, dirUrl());
-            nonceHint.innerText = '';
-            if (pool.entries.length === 0) {
-                const dirStored = env.objectStore.get(dirUrl());
-                if (dirStored && dirStored.resource && dirStored.resource.newNonce) {
-                    nonceHint.innerText = 'Pool is empty, fetching a nonce…';
-                    try {
-                        await new AcmeDirectory(dirStored, env).newNonce();
-                        nonceHint.innerText = '';
-                    } catch (e) {
-                        nonceHint.innerText = `Could not fetch a nonce: ${e}`;
-                    }
-                    renderTreeview();
-                    refreshNonceOptions();
+            const directory = store.get(dirUrl());
+            if (pool().entries.length === 0 && directory?.resource?.newNonce) {
+                nonceHint.innerText = 'Pool is empty, fetching a nonce…';
+                try {
+                    await sendRequest(env, new AcmeDirectory(directory, env).request('newNonce'));
+                    nonceHint.innerText = '';
+                } catch (e) {
+                    nonceHint.innerText = `Could not fetch a nonce: ${e.message || e}`;
                 }
+                renderTree();
             }
-            const newest = pool.entries[pool.entries.length - 1];
-            nonceInput.value = newest ? newest.nonce : '';
-            if (!newest && nonceHint.innerText === '') {
+            nonceInput.value = pool().entries.at(-1)?.nonce ?? '';
+            if (nonceInput.value === '' && nonceHint.innerText === '') {
                 nonceHint.innerText = 'No nonce available for this directory.';
             }
-        } else {
-            nonceHint.innerText = '';
         }
+        refreshNonceOptions();
         await regenProtected();
     }
 
@@ -1747,35 +1191,26 @@ function renderRequester(cfg) {
     // 'click' covers the Add / Remove row buttons, which fire no input event.
     for (const ev of ['input', 'change', 'click']) form.addEventListener(ev, onFormEdit);
 
-    urlInput.addEventListener('input', () => regenProtected());
+    urlInput.addEventListener('input', regenProtected);
+    kidInput.addEventListener('input', regenProtected);
+    nonceInput.addEventListener('input', regenProtected);
+    nonceInput.addEventListener('focus', refreshNonceOptions);
     keySelect.addEventListener('change', () => {
-        if (ctx.onKeyChange) ctx.onKeyChange(keySelect.value);
+        ctx.onKeyChange?.(keySelect.value);
         regenProtected();
     });
     ctx.setKey = (name) => {
         refreshKeyOptions(name);
         regenProtected();
     };
-    kidInput.addEventListener('input', () => regenProtected());
-    nonceInput.addEventListener('input', () => regenProtected());
-    nonceInput.addEventListener('focus', refreshNonceOptions);
-    payloadArea.addEventListener('input', () => resign());
-    protectedArea.addEventListener('input', () => resign());
+    payloadArea.addEventListener('input', resign);
+    protectedArea.addEventListener('input', resign);
     signedArea.addEventListener('input', updateSubmit);
-
     autoBox.addEventListener('change', () => {
         autoNonce = autoBox.checked;
         applyNonceMode();
         if (autoNonce) pickNonce();
     });
-
-    const setMode = (/** @type {boolean} */ auth) => {
-        authenticated = auth;
-        applyMode();
-        if (auth) pickNonce();
-    };
-    authBtn.onclick = () => setMode(true);
-    unauthBtn.onclick = () => setMode(false);
     methodSelect.addEventListener('change', () => {
         plainMethod = methodSelect.value;
         applyMode();
@@ -1786,39 +1221,38 @@ function renderRequester(cfg) {
         updateSubmit();
         notice.hidden = true;
         const auth = authenticated;
-        const method = auth ? 'POST' : methodSelect.value;
-        const sendsBody = method === 'POST';
+        const method = methodSelect.value;
         /** @type {Record<string, string>} */
         let headers = {};
-        if (auth) headers = {'Content-Type': 'application/jose+json'};
-        else if (sendsBody) headers = {'Content-Type': 'application/json'};
-        const usedNonce = nonceInput.value;
+        if (auth) headers = JOSE_HEADERS;
+        else if (method === 'POST') headers = {'Content-Type': 'application/json'};
         try {
+            // The nonce is spent once sent, whatever the server makes of the request.
+            if (auth) pool().delete(nonceInput.value);
             const result = await submitRequest({
                 env,
                 url: urlInput.value,
                 method,
                 headers,
                 body: auth ? signedArea.value : payloadArea.value,
-                type: cfg.type,
-                parent: cfg.parent,
-                name: cfg.getName ? cfg.getName() : (cfg.name || ''),
-                key: cfg.type === 'directory' ? undefined : (keySelect.value || undefined),
+                type: request.type,
+                parent: request.parent,
+                name: cfg.getName ? cfg.getName() : request.name,
+                key: keySelect.value || undefined,
                 directoryUrl: dirUrl(),
-                postProcess: cfg.postProcess,
             });
-            // The nonce is spent whether or not the server liked the request.
-            if (auth && usedNonce !== '') getNoncePool(env, dirUrl()).delete(usedNonce);
-            renderTreeview();
 
-            if (result.ok && cfg.type) {
-                viewObject(result.targetUrl); // shows the stored exchange in #poster
+            if (result.ok && request.type) {
+                ctx.onStored?.(result.targetUrl);
+                viewObject(result.targetUrl); // shows the stored exchange in the right-hand panel
                 return;
             }
 
-            renderResponseInto(respPane, result.lastResponse);
-            if (cfg.afterSubmit) cfg.afterSubmit();
-            await pickNonce(); // ready to go again
+            // Nothing was stored, so stay here with the response, ready to go again.
+            renderTree();
+            if (store.get(selected)?.type === 'nonces') renderNoncePage(selected);
+            respPane.replaceChildren(...responseView(result.lastResponse));
+            await pickNonce();
             if (!result.ok && auth && autoNonce && nonceInput.value !== '' && isBadNonce(result.lastResponse)) {
                 notice.innerText = 'The server rejected the nonce (badNonce). A fresh one is filled in: submit again.';
                 notice.hidden = false;
@@ -1827,9 +1261,8 @@ function renderRequester(cfg) {
                 activate('resp');
             }
         } catch (e) {
-            const err = element('p', `Network error: ${e}`);
-            err.className = 'errorText';
-            respPane.replaceChildren(err);
+            renderTree();
+            respPane.replaceChildren(errorText(`Request failed: ${e.message || e}`));
             activate('resp');
         } finally {
             busy = false;
@@ -1844,152 +1277,36 @@ function renderRequester(cfg) {
     pickNonce();
 }
 
-function hintText(/** @type {string} */ text) {
-    const p = element('p', text);
-    p.className = 'hint';
-    return p;
-}
-
-/** Title row of the right-hand panel, with its close button. */
-function posterHead(/** @type {string} */ title) {
-    const closeBtn = element('button', '✕');
-    closeBtn.type = 'button';
-    closeBtn.className = 'posterClose';
-    closeBtn.title = 'Close';
-    closeBtn.onclick = hidePoster;
-    const head = div(element('h2', title), closeBtn);
-    head.className = 'posterHead';
-    return head;
-}
-
-/** Build a tab button with `.tabBtn` styling and a data-tab attribute. */
-function makeTabBtn(/** @type {string} */ text) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'tabBtn';
-    b.innerText = text;
-    b.dataset.tab = text.toLowerCase().slice(0, 4); // 'requ' | 'resp' — only used for resp lookup
-    return b;
-}
+// ---------------------------------------------------------------------------
+// Column splitters
+// ---------------------------------------------------------------------------
 
 /**
- * Wrap a control with an uppercase field-label div. Pass grow=true for
- * textarea rows that should expand to fill available vertical space.
- * @param {string} name
- * @param {HTMLElement} control
- * @param {boolean} [grow]
+ * Let the user drag the dividers between the columns. Each `.splitter` names
+ * the column it resizes (`data-resizes`) and which side of it that column is
+ * on (`data-side`).
  */
-function labeled(name, control, grow = false) {
-    const lbl = document.createElement('div');
-    lbl.className = 'fieldLabel';
-    lbl.innerText = name;
-    const wrapper = div(lbl, control);
-    wrapper.className = grow ? 'field grow' : 'field';
-    return wrapper;
-}
+function initSplitters() {
+    for (const sp of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.splitter'))) {
+        sp.addEventListener('mousedown', (e) => {
+            const target = document.getElementById(sp.dataset.resizes);
+            e.preventDefault();
+            sp.classList.add('dragging');
+            const startX = e.clientX;
+            const startWidth = target.offsetWidth;
+            // A column to the right of its splitter grows as the mouse moves left.
+            const direction = sp.dataset.side === 'right' ? -1 : 1;
 
-/**
- * Render an HTTP response into a tab pane (status, headers, body).
- * @param {HTMLElement} pane
- * @param {import("./storage.js").HttpResponseRecord} resp
- */
-function renderResponseInto(pane, resp) {
-    const status = element('p', `${resp.status} ${resp.statusText}`);
-    status.className = (resp.status >= 200 && resp.status < 300) ? 'statusOk' : 'statusErr';
-
-    const headers = element('pre', resp.headers.map(([k, v]) => `${k}: ${v}`).join('\n'));
-    const body = element('pre', prettyBody(resp.body, resp.contentType));
-
-    pane.replaceChildren(
-        labeled('Status', status),
-        labeled('Headers', headers),
-        labeled('Body', body),
-    );
-}
-
-/**
- * Render an HTTP request into a tab pane (method+url, headers, body).
- * @param {HTMLElement} pane
- * @param {import("./storage.js").HttpRequestRecord} req
- */
-function renderRequestInto(pane, req) {
-    const line = element('pre', `${req.method} ${req.url}`);
-    const headers = element('pre',
-        Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join('\n'));
-    const body = element('pre', prettyBody(req.body, 'application/jose+json'));
-    pane.replaceChildren(
-        labeled('Request Line', line),
-        labeled('Headers', headers),
-        labeled('Body', body),
-    );
-}
-
-/** Pretty-print a JSON body if it parses, else return as-is. */
-function prettyBody(/** @type {string} */ body, /** @type {string | null} */ _ct) {
-    if (!body) return '';
-    try {
-        return JSON.stringify(JSON.parse(body), null, 2);
-    } catch {
-        return body;
+            const onMove = (/** @type {MouseEvent} */ mv) => {
+                target.style.width = `${Math.max(120, startWidth + direction * (mv.clientX - startX))}px`;
+            };
+            const onUp = () => {
+                sp.classList.remove('dragging');
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        });
     }
 }
-
-/** If the stored object has a recorded HTTP exchange, show it in #poster. */
-function showLastExchangeForObject(/** @type {string} */ url) {
-    const stored = getObject(url);
-    if (!stored || !stored.lastResponse || !stored.lastRequest) {
-        hidePoster();
-        return;
-    }
-
-    const poster = document.getElementById('poster');
-    poster.hidden = false;
-
-    const reqTab = makeTabBtn('Request');
-    const respTab = makeTabBtn('Response');
-    const tabBar = div(reqTab, respTab);
-    tabBar.className = 'tabBar';
-
-    const reqPane = document.createElement('div');
-    reqPane.className = 'tabPane';
-    const respPane = document.createElement('div');
-    respPane.className = 'tabPane';
-
-    renderRequestInto(reqPane, stored.lastRequest);
-    renderResponseInto(respPane, stored.lastResponse);
-
-    function activate(/** @type {'req'|'resp'} */ which) {
-        reqTab.classList.toggle('active', which === 'req');
-        respTab.classList.toggle('active', which === 'resp');
-        reqPane.hidden = which !== 'req';
-        respPane.hidden = which !== 'resp';
-    }
-    reqTab.onclick = () => activate('req');
-    respTab.onclick = () => activate('resp');
-    activate('resp'); // default to response when viewing past exchange
-
-    poster.replaceChildren(posterHead('Last exchange'), tabBar, reqPane, respPane);
-}
-
-/** Walk parent chain to find the directory URL (for nonce pool lookups). */
-function findDirectoryUrl(/** @type {string} */ url) {
-    let obj = getObject(url);
-    let here = url;
-    while (obj && obj.type !== 'directory') {
-        here = obj.parent;
-        obj = getObject(here);
-    }
-    return obj ? obj.url : here;
-}
-
-/** Walk parent chain to find the account URL (for KID). */
-function findAccountUrl(/** @type {string} */ url) {
-    let obj = getObject(url);
-    let here = url;
-    while (obj && obj.type !== 'account') {
-        here = obj.parent;
-        obj = getObject(here);
-    }
-    return obj ? obj.url : here;
-}
-

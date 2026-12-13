@@ -1,13 +1,18 @@
 import {test, expect, describe} from "bun:test";
 import {
-    NoncePool, NO_NONCE_SENTINEL, nonceStorageUrl, getNoncePool, resetNoncePools,
-    AcmeObject, AcmeDirectory, AcmeAccount, AcmeOrder, AcmeAuthorization,
-    AcmeChallenge, AcmeCertificate, fromStored, splitPemChain, parseLinkHeaders,
-    signText, submitRequest, submitSigned, deleteObjectTree, objectTree,
+    NoncePool, AcmeOrder, AcmeCertificate, AcmeChallenge, fromStored, parseLinkHeaders,
+    signText, submitRequest, sendRequest, deleteObjectTree, objectTree,
 } from "./acme.js";
-import {protect} from "./jws.js";
+import {generateKeyPair, jwkThumbprint} from "./keys.js";
+
+const DIR = "https://ca/dir";
+const ACCT = "https://ca/acct/1";
+const ORDER = "https://ca/order/1";
+const AUTHZ = "https://ca/authz/1";
+const CHALL = "https://ca/chall/1";
 
 /**
+ * An in-memory Env. `fetch` fails until a test stubs it with `stubFetch`.
  * @returns {import("./browserEnv.js").Env}
  */
 function fakeEnv() {
@@ -29,345 +34,328 @@ function fakeEnv() {
             list: () => [...keys.keys()],
             delete: (name) => { keys.delete(name); },
         },
-        fetch: globalThis.fetch.bind(globalThis),
+        fetch: /** @type {any} */ (async () => { throw new Error("unexpected fetch"); }),
         subtle: globalThis.crypto.subtle,
     };
 }
 
-describe("NoncePool", () => {
-    test("add/take/delete round-trip", () => {
-        const env = fakeEnv();
-        const pool = new NoncePool(env, "https://ca/dir", []);
-        pool.add("n1", 1000);
-        pool.add("n2", 2000);
-        pool.add("n3", 3000);
-        expect(pool.entries.length).toBe(3);
-
-        // take is LIFO
-        expect(pool.take()).toBe("n3");
-        expect(pool.entries.length).toBe(2);
-
-        // delete by value
-        expect(pool.delete("n1")).toBe(true);
-        expect(pool.entries.length).toBe(1);
-        expect(pool.entries[0].nonce).toBe("n2");
-
-        // delete missing returns false
-        expect(pool.delete("nope")).toBe(false);
-    });
-
-    test("take from empty returns sentinel", () => {
-        const env = fakeEnv();
-        const pool = new NoncePool(env, "https://ca/dir", []);
-        expect(pool.take()).toBe(NO_NONCE_SENTINEL);
-    });
-
-    test("persists into the object store", () => {
-        const env = fakeEnv();
-        const pool = new NoncePool(env, "https://ca/dir", []);
-        pool.add("n1", 12345);
-        const stored = env.objectStore.get(nonceStorageUrl("https://ca/dir"));
-        expect(stored).toBeDefined();
-        expect(stored.type).toBe("nonces");
-        expect(stored.parent).toBe("https://ca/dir");
-        expect(stored.resource.nonces).toEqual([{nonce: "n1", timestamp: 12345}]);
-        expect(stored.name).toBe("Nonce Pool (1)");
-    });
-
-    test("hydrates from storage and migrates legacy string entries", () => {
-        const env = fakeEnv();
-        env.objectStore.put({
-            url: nonceStorageUrl("https://ca/dir"),
-            type: "nonces", name: "", parent: "https://ca/dir",
-            resource: {nonces: ["legacy", {nonce: "newer", timestamp: 5}]},
-        });
-        const pool = NoncePool.load(env, "https://ca/dir");
-        expect(pool.entries).toEqual([
-            {nonce: "legacy", timestamp: null},
-            {nonce: "newer", timestamp: 5},
-        ]);
-    });
-
-    test("captureFromHeaders skips when header missing", () => {
-        const env = fakeEnv();
-        const pool = new NoncePool(env, "https://ca/dir", []);
-        pool.captureFromHeaders(new Headers());
-        expect(pool.entries.length).toBe(0);
-        pool.captureFromHeaders(new Headers({"replay-nonce": "abc"}));
-        expect(pool.entries.length).toBe(1);
-        expect(pool.entries[0].nonce).toBe("abc");
-    });
-
-    test("getNoncePool memoizes per env", () => {
-        resetNoncePools();
-        const env = fakeEnv();
-        const a = getNoncePool(env, "https://ca/dir");
-        const b = getNoncePool(env, "https://ca/dir");
-        expect(a).toBe(b);
-    });
-});
-
-describe("parent-chain walks", () => {
-    test("directoryUrl and accountUrl walk through arbitrary depth", () => {
-        const env = fakeEnv();
-        const dirUrl = "https://ca/dir";
-        const acctUrl = "https://ca/acct/1";
-        const orderUrl = "https://ca/order/1";
-        const authzUrl = "https://ca/authz/1";
-        const chUrl = "https://ca/chall/1";
-        env.objectStore.put({url: dirUrl, type: "directory", name: "", parent: "", resource: {}});
-        env.objectStore.put({url: acctUrl, type: "account", name: "", parent: dirUrl, resource: {}});
-        env.objectStore.put({url: orderUrl, type: "order", name: "", parent: acctUrl, resource: {}});
-        env.objectStore.put({url: authzUrl, type: "authorization", name: "", parent: orderUrl, resource: {}});
-        env.objectStore.put({url: chUrl, type: "challenge", name: "", parent: authzUrl, resource: {}});
-
-        const ch = fromStored(env.objectStore.get(chUrl), env);
-        expect(ch.directoryUrl).toBe(dirUrl);
-        expect(ch.accountUrl).toBe(acctUrl);
-    });
-});
-
-describe("fromStored dispatch", () => {
+/**
+ * An Env holding a directory, an account with key "k1", and an order with one
+ * authorization and one challenge of the given type.
+ */
+async function seededEnv(challengeType = "http-01") {
     const env = fakeEnv();
-    /** @type {Array<{type: string, cls: typeof AcmeObject}>} */
-    const cases = [
-        {type: "directory", cls: AcmeDirectory},
-        {type: "account", cls: AcmeAccount},
-        {type: "order", cls: AcmeOrder},
-        {type: "authorization", cls: AcmeAuthorization},
-        {type: "challenge", cls: AcmeChallenge},
-        {type: "certificate", cls: AcmeCertificate},
-    ];
-    for (const {type, cls} of cases) {
-        test(`type=${type} → ${cls.name}`, () => {
-            const obj = fromStored({url: `https://x/${type}`, type, name: "", parent: "", resource: {}}, env);
-            expect(obj).toBeInstanceOf(cls);
-        });
-    }
-
-    test("unknown type falls back to AcmeObject", () => {
-        const obj = fromStored({url: "x", type: "weird", name: "", parent: "", resource: {}}, env);
-        expect(obj).toBeInstanceOf(AcmeObject);
+    await env.keyStore.put("k1", await generateKeyPair(env.subtle));
+    const put = (url, type, parent, resource) =>
+        env.objectStore.put({url, type, name: "", parent, resource, key: type === "directory" ? undefined : "k1"});
+    put(DIR, "directory", "", {
+        newNonce: "https://ca/new-nonce", newAccount: "https://ca/new-acct", newOrder: "https://ca/new-order",
+        meta: {caaIdentities: ["example-ca.org"]},
     });
-});
+    put(ACCT, "account", DIR, {status: "valid"});
+    put(ORDER, "order", ACCT, {status: "pending", finalize: `${ORDER}/finalize`, authorizations: [AUTHZ]});
+    put(AUTHZ, "authorization", ORDER, {identifier: {type: "dns", value: "example.com"}});
+    put(CHALL, "challenge", AUTHZ, {type: challengeType, status: "pending", token: "tok123"});
+    return env;
+}
 
-describe("AcmeOrder.normalizeCsr", () => {
-    test("base64url DER passes through unchanged", () => {
-        expect(AcmeOrder.normalizeCsr("abc-_123")).toBe("abc-_123");
-        expect(AcmeOrder.normalizeCsr("  abc  ")).toBe("abc");
+/** @param {import("./browserEnv.js").Env} env @param {string} url */
+const load = (env, url) => fromStored(env.objectStore.get(url), env);
+
+/**
+ * Make `env.fetch` answer every request with `reply`, recording what was sent.
+ * @param {import("./browserEnv.js").Env} env
+ * @param {{status?: number, headers?: Record<string, string>, body?: string}} reply
+ */
+function stubFetch(env, reply) {
+    /** @type {Array<{url: string, init: RequestInit}>} */
+    const calls = [];
+    env.fetch = /** @type {any} */ (async (url, init) => {
+        calls.push({url, init});
+        return new Response(reply.body ?? "", {status: reply.status ?? 200, headers: reply.headers ?? {}});
     });
-
-    test("PEM is stripped and base64-→base64url converted", () => {
-        const pem = "-----BEGIN CERTIFICATE REQUEST-----\nAB+/CD\nEF==\n-----END CERTIFICATE REQUEST-----";
-        // base64 "AB+/CDEF" → base64url "AB-_CDEF" (trailing == padding dropped)
-        expect(AcmeOrder.normalizeCsr(pem)).toBe("AB-_CDEF");
-    });
-});
-
-describe("AcmeCertificate", () => {
-    test("ingest splits multi-cert chain", () => {
-        const cert = "-----BEGIN CERTIFICATE-----\nMIIA\n-----END CERTIFICATE-----";
-        const cert2 = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
-        const body = `${cert}\n${cert2}\n`;
-        const ingested = AcmeCertificate.ingest(body, "application/pem-certificate-chain");
-        expect(ingested.pem).toBe(body);
-        expect(ingested.chain).toEqual([cert, cert2]);
-    });
-
-    test("ingest handles single cert with CRLF", () => {
-        const body = "-----BEGIN CERTIFICATE-----\r\nMIIA\r\n-----END CERTIFICATE-----\r\n";
-        const ingested = AcmeCertificate.ingest(body, "application/pem-certificate-chain");
-        expect(ingested.chain.length).toBe(1);
-    });
-
-    test("ingest of empty body yields empty chain", () => {
-        const ingested = AcmeCertificate.ingest("", "application/pem-certificate-chain");
-        expect(ingested.chain).toEqual([]);
-    });
-
-    test("splitPemChain returns [] when no markers", () => {
-        expect(splitPemChain("garbage")).toEqual([]);
-    });
-
-    test("alternateLinks parses Link: rel=alternate from stored response headers", () => {
-        const env = fakeEnv();
-        env.objectStore.put({
-            url: "https://ca/cert/1", type: "certificate", name: "", parent: "https://ca/order/1",
-            resource: {pem: "", chain: []},
-            lastResponse: {
-                status: 200, statusText: "OK", body: "", contentType: null,
-                headers: [
-                    ["content-type", "application/pem-certificate-chain"],
-                    ["link", "<https://ca/acme/directory>;rel=\"index\""],
-                    ["link", "<https://ca/acme/cert/1/alt/1>;rel=\"alternate\""],
-                    ["link", "<https://ca/acme/cert/1/alt/2>;rel=\"alternate\", <https://ca/acme/cert/1/alt/3>;rel=\"alternate\""],
-                ],
-            },
-        });
-        const cert = /** @type {AcmeCertificate} */ (fromStored(env.objectStore.get("https://ca/cert/1"), env));
-        expect(cert.alternateLinks()).toEqual([
-            "https://ca/acme/cert/1/alt/1",
-            "https://ca/acme/cert/1/alt/2",
-            "https://ca/acme/cert/1/alt/3",
-        ]);
-    });
-
-    test("alternateLinks is empty when no lastResponse recorded", () => {
-        const env = fakeEnv();
-        env.objectStore.put({
-            url: "https://ca/cert/1", type: "certificate", name: "", parent: "https://ca/order/1",
-            resource: null,
-        });
-        const cert = /** @type {AcmeCertificate} */ (fromStored(env.objectStore.get("https://ca/cert/1"), env));
-        expect(cert.alternateLinks()).toEqual([]);
-    });
-
-    test("parseLinkHeaders handles unquoted params and comma-separated values", () => {
-        const links = parseLinkHeaders([
-            ["Link", "<https://x/a>; rel=alternate"],
-            ["link", "<https://x/b>;rel=\"up\""],
-        ]);
-        expect(links).toEqual([
-            {url: "https://x/a", params: {rel: "alternate"}},
-            {url: "https://x/b", params: {rel: "up"}},
-        ]);
-    });
-
-    test("fromStored migrates legacy {value, contentType} to {pem, chain}", () => {
-        const env = fakeEnv();
-        const pem = "-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----";
-        env.objectStore.put({
-            url: "https://ca/cert/1", type: "certificate", name: "", parent: "https://ca/order/1",
-            resource: {value: pem, contentType: "application/pem-certificate-chain"},
-        });
-        const cert = /** @type {AcmeCertificate} */ (fromStored(env.objectStore.get("https://ca/cert/1"), env));
-        expect(cert).toBeInstanceOf(AcmeCertificate);
-        // migrated in place
-        const stored = env.objectStore.get("https://ca/cert/1");
-        expect(stored.resource.pem).toBe(pem);
-        expect(stored.resource.chain).toEqual([pem]);
-        expect(stored.resource.value).toBeUndefined();
-    });
-});
-
-describe("AcmeChallenge.instructions", () => {
-    /** Build a chall→authz→order→account→directory tree for instructions tests. */
-    function challengeTree(env, chType) {
-        const dirUrl = "https://ca/dir";
-        const acctUrl = "https://ca/acct/1";
-        const orderUrl = "https://ca/order/1";
-        const authzUrl = "https://ca/authz/1";
-        const chUrl = "https://ca/chall/1";
-        env.objectStore.put({url: dirUrl, type: "directory", name: "", parent: "",
-            resource: {meta: {caaIdentities: ["example-ca.org"]}}});
-        env.objectStore.put({url: acctUrl, type: "account", name: "", parent: dirUrl, resource: {}});
-        env.objectStore.put({url: orderUrl, type: "order", name: "", parent: acctUrl, resource: {}});
-        env.objectStore.put({url: authzUrl, type: "authorization", name: "", parent: orderUrl,
-            resource: {identifier: {type: "dns", value: "example.com"}}});
-        env.objectStore.put({url: chUrl, type: "challenge", name: "", parent: authzUrl,
-            resource: {type: chType, status: "pending", token: "tok123"}, key: "k1"});
-        return chUrl;
-    }
-
-    test("http-01 instructions include the well-known path and key authorization", async () => {
-        const env = fakeEnv();
-        const url = challengeTree(env, "http-01");
-        const ch = /** @type {AcmeChallenge} */ (fromStored(env.objectStore.get(url), env));
-        const items = await ch.instructions();
-        const paths = items.filter(i => i.copiable).map(i => i.copiable);
-        expect(paths[0]).toBe("http://example.com/.well-known/acme-challenge/tok123");
-        // key authorization is "tok123.<thumbprint>"
-        expect(paths[1].startsWith("tok123.")).toBe(true);
-    });
-
-    test("dns-01 instructions emit _acme-challenge.<domain> and a base64url SHA-256", async () => {
-        const env = fakeEnv();
-        const url = challengeTree(env, "dns-01");
-        const ch = /** @type {AcmeChallenge} */ (fromStored(env.objectStore.get(url), env));
-        const items = await ch.instructions();
-        const copiables = items.filter(i => i.copiable).map(i => i.copiable);
-        expect(copiables[0]).toBe("_acme-challenge.example.com");
-        // base64url, no padding
-        expect(/^[A-Za-z0-9_-]+$/.test(copiables[1])).toBe(true);
-    });
-
-    test("tls-alpn-01 emits a 64-char hex digest", async () => {
-        const env = fakeEnv();
-        const url = challengeTree(env, "tls-alpn-01");
-        const ch = /** @type {AcmeChallenge} */ (fromStored(env.objectStore.get(url), env));
-        const items = await ch.instructions();
-        const copiables = items.filter(i => i.copiable).map(i => i.copiable);
-        expect(copiables[0]).toBe("example.com");
-        expect(copiables[1]).toMatch(/^[0-9a-f]{64}$/);
-    });
-
-    test("dns-persist-01 uses CAA identity and account URI", async () => {
-        const env = fakeEnv();
-        const url = challengeTree(env, "dns-persist-01");
-        const ch = /** @type {AcmeChallenge} */ (fromStored(env.objectStore.get(url), env));
-        const items = await ch.instructions();
-        const copiables = items.filter(i => i.copiable).map(i => i.copiable);
-        expect(copiables[0]).toBe("_validation-persist.example.com");
-        expect(copiables[1]).toBe("example-ca.org; accounturi=https://ca/acct/1");
-    });
-
-    test("dns-persist-01 appends policy=wildcard for wildcard authzs", async () => {
-        const env = fakeEnv();
-        const url = challengeTree(env, "dns-persist-01");
-        // Mark the parent authz as wildcard.
-        const authz = env.objectStore.get("https://ca/authz/1");
-        authz.resource.wildcard = true;
-        env.objectStore.put(authz);
-
-        const ch = /** @type {AcmeChallenge} */ (fromStored(env.objectStore.get(url), env));
-        const items = await ch.instructions();
-        const copiables = items.filter(i => i.copiable).map(i => i.copiable);
-        expect(copiables[1]).toBe("example-ca.org; accounturi=https://ca/acct/1; policy=wildcard");
-    });
-});
-
-describe("jws.protect", () => {
-    test("kid form sets kid and omits jwk", async () => {
-        const subtle = globalThis.crypto.subtle;
-        const pair = await subtle.generateKey(
-            {name: "ECDSA", namedCurve: "P-256"}, true, ["sign", "verify"]);
-        const prot = await protect(subtle, pair, "https://acct/1", "nonce-abc", "https://x/y");
-        expect(prot.alg).toBe("ES256");
-        expect(prot.nonce).toBe("nonce-abc");
-        expect(prot.url).toBe("https://x/y");
-        expect(prot.kid).toBe("https://acct/1");
-        expect(prot.jwk).toBeUndefined();
-    });
-
-    test("kid=null form embeds jwk and omits kid", async () => {
-        const subtle = globalThis.crypto.subtle;
-        const pair = await subtle.generateKey(
-            {name: "ECDSA", namedCurve: "P-256"}, true, ["sign", "verify"]);
-        const prot = await protect(subtle, pair, null, "nonce-abc", "https://x/y");
-        expect(prot.kid).toBeUndefined();
-        expect(prot.jwk).toBeDefined();
-        expect(prot.jwk.kty).toBe("EC");
-        expect(prot.jwk.crv).toBe("P-256");
-        expect(typeof prot.jwk.x).toBe("string");
-        expect(typeof prot.jwk.y).toBe("string");
-    });
-});
+    return calls;
+}
 
 /** @param {string} s */
-function unb64url(s) {
-    return Buffer.from(s, "base64url").toString("utf8");
-}
+const unb64url = (s) => Buffer.from(s, "base64url").toString("utf8");
+
+describe("NoncePool", () => {
+    test("hands out the newest nonce first, and each only once", () => {
+        const pool = new NoncePool(fakeEnv(), DIR);
+        pool.add("n1");
+        pool.add("n2");
+        expect(pool.take()).toBe("n2");
+        expect(pool.take()).toBe("n1");
+        expect(pool.take()).toBeNull();
+    });
+
+    test("a nonce can be removed by value", () => {
+        const pool = new NoncePool(fakeEnv(), DIR);
+        pool.add("n1");
+        pool.add("n2");
+        expect(pool.delete("n1")).toBe(true);
+        expect(pool.delete("n1")).toBe(false);
+        expect(pool.entries.map((e) => e.nonce)).toEqual(["n2"]);
+    });
+
+    test("lives in the object store under its directory, shared by every pool for that directory", () => {
+        const env = fakeEnv();
+        new NoncePool(env, DIR).add("n1", 12345);
+        const [stored] = Array.from(env.objectStore.list(), ([, o]) => o);
+        expect(stored).toMatchObject({type: "nonces", parent: DIR});
+        expect(new NoncePool(env, DIR).entries).toEqual([{nonce: "n1", timestamp: 12345}]);
+        expect(new NoncePool(env, "https://other/dir").entries).toEqual([]);
+    });
+
+    test("reads pools stored before nonces had timestamps", () => {
+        const env = fakeEnv();
+        const pool = new NoncePool(env, DIR);
+        env.objectStore.put({
+            url: pool.url, type: "nonces", name: "", parent: DIR,
+            resource: {nonces: ["legacy", {nonce: "newer", timestamp: 5}]},
+        });
+        expect(pool.entries).toEqual([{nonce: "legacy", timestamp: null}, {nonce: "newer", timestamp: 5}]);
+        expect(pool.take()).toBe("newer");
+        expect(pool.take()).toBe("legacy");
+    });
+});
+
+describe("requests", () => {
+    test("every object knows its directory and account, however deep it is", async () => {
+        const env = await seededEnv();
+        const challenge = load(env, CHALL);
+        expect(challenge.directoryUrl).toBe(DIR);
+        expect(challenge.accountUrl).toBe(ACCT);
+        expect(load(env, DIR).accountUrl).toBeNull();
+    });
+
+    test("reload is a POST-as-GET signed by the owning account, replacing the object", async () => {
+        const env = await seededEnv();
+        expect(load(env, AUTHZ).request("reload")).toMatchObject({
+            url: AUTHZ, authenticated: true, payload: "", key: "k1", kid: ACCT, directoryUrl: DIR,
+            type: "authorization", parent: ORDER,
+        });
+    });
+
+    test("a directory reloads with a plain GET, and newNonce is a HEAD that stores nothing", async () => {
+        const env = await seededEnv();
+        const directory = load(env, DIR);
+        expect(directory.request("reload")).toMatchObject(
+            {url: DIR, authenticated: false, method: "GET", type: "directory", parent: ""});
+        expect(directory.request("newNonce")).toMatchObject(
+            {url: "https://ca/new-nonce", authenticated: false, method: "HEAD", type: null, directoryUrl: DIR});
+    });
+
+    test("newAccount embeds the key (no kid) and files the account under the directory", async () => {
+        const env = await seededEnv();
+        expect(load(env, DIR).request("newAccount")).toMatchObject(
+            {url: "https://ca/new-acct", authenticated: true, kid: null, type: "account", parent: DIR});
+    });
+
+    test("an account's newOrder goes to the directory's URL, signed as the account, filed under it", async () => {
+        const env = await seededEnv();
+        expect(load(env, ACCT).request("newOrder")).toMatchObject({
+            url: "https://ca/new-order", authenticated: true, key: "k1", kid: ACCT, directoryUrl: DIR,
+            type: "order", parent: ACCT,
+        });
+    });
+
+    test("finalize posts to the order's finalize URL and replaces the order", async () => {
+        const env = await seededEnv();
+        expect(load(env, ORDER).request("finalize")).toMatchObject(
+            {url: `${ORDER}/finalize`, kid: ACCT, type: "order", parent: ACCT});
+    });
+
+    test("responding to a challenge posts {} to the challenge itself", async () => {
+        const env = await seededEnv();
+        expect(load(env, CHALL).request("respond")).toMatchObject(
+            {url: CHALL, payload: {}, kid: ACCT, type: "challenge", parent: AUTHZ});
+    });
+
+    test("methods the directory doesn't advertise are disabled and can't be requested", async () => {
+        const env = await seededEnv();
+        const account = load(env, ACCT);
+        expect(account.methodEnabled("newOrder")).toBe(true);
+        expect(account.methodEnabled("newAuthz")).toBe(false);
+        expect(() => account.request("newAuthz")).toThrow(/does not advertise newAuthz/);
+        expect(() => load(env, AUTHZ).request("finalize")).toThrow(/no finalize method/);
+    });
+});
+
+describe("submitRequest", () => {
+    test("a GET sends no body and stores the reply under the given name", async () => {
+        const env = fakeEnv();
+        const calls = stubFetch(env, {body: '{"newNonce":"https://ca/nonce"}'});
+        const result = await submitRequest({
+            env, url: DIR, method: "GET", body: "ignored",
+            type: "directory", parent: "", name: "CA", directoryUrl: DIR,
+        });
+        expect(result.ok).toBe(true);
+        expect(calls[0].init.method).toBe("GET");
+        expect(calls[0].init.body).toBeUndefined();
+        expect(env.objectStore.get(DIR)).toMatchObject({
+            name: "CA", resource: {newNonce: "https://ca/nonce"},
+            lastRequest: {method: "GET", url: DIR, body: ""},
+            lastResponse: {status: 200, body: '{"newNonce":"https://ca/nonce"}'},
+        });
+    });
+
+    test("the reply's Replay-Nonce goes into the directory's pool, even when nothing is stored", async () => {
+        const env = fakeEnv();
+        stubFetch(env, {headers: {"Replay-Nonce": "fresh"}});
+        await submitRequest({
+            env, url: "https://ca/nonce", method: "HEAD", type: null, parent: DIR, directoryUrl: DIR,
+        });
+        expect(Array.from(env.objectStore.list(), ([url]) => url)).toEqual([new NoncePool(env, DIR).url]);
+        expect(new NoncePool(env, DIR).take()).toBe("fresh");
+    });
+
+    test("an error reply is returned but not stored, and its nonce is still kept", async () => {
+        const env = fakeEnv();
+        const calls = stubFetch(env, {
+            status: 400, body: '{"type":"urn:ietf:params:acme:error:malformed"}', headers: {"Replay-Nonce": "next"},
+        });
+        const result = await submitRequest({
+            env, url: "https://ca/new-order", method: "POST",
+            headers: {"Content-Type": "application/json"}, body: '{"identifiers":[]}',
+            type: "order", parent: ACCT, directoryUrl: DIR,
+        });
+        expect(result.ok).toBe(false);
+        expect(result.lastResponse.status).toBe(400);
+        expect(calls[0].init.body).toBe('{"identifiers":[]}');
+        expect(env.objectStore.get("https://ca/new-order")).toBeUndefined();
+        expect(new NoncePool(env, DIR).take()).toBe("next");
+    });
+
+    test("a created object is stored at its Location, with a stub for each child it names", async () => {
+        const env = await seededEnv();
+        const order = {status: "valid", authorizations: [AUTHZ, "https://ca/authz/2"], certificate: "https://ca/cert/1"};
+        stubFetch(env, {status: 201, body: JSON.stringify(order), headers: {Location: "https://ca/order/2"}});
+        const result = await submitRequest({
+            env, url: "https://ca/new-order", method: "POST", body: "{}",
+            type: "order", parent: ACCT, key: "k1", directoryUrl: DIR,
+        });
+        expect(result.targetUrl).toBe("https://ca/order/2");
+        expect(env.objectStore.get("https://ca/order/2")).toMatchObject({type: "order", parent: ACCT, resource: order});
+        const stub = {parent: "https://ca/order/2", resource: null, key: "k1"};
+        expect(env.objectStore.get("https://ca/authz/2")).toMatchObject({type: "authorization", ...stub});
+        expect(env.objectStore.get("https://ca/cert/1")).toMatchObject({type: "certificate", ...stub});
+        // A child we already hold is left as it is.
+        expect(env.objectStore.get(AUTHZ)).toMatchObject({parent: ORDER, resource: {identifier: {value: "example.com"}}});
+    });
+
+    test("an authorization's challenges are stored from the copies it carries, and refreshed when it reloads", async () => {
+        const env = await seededEnv();
+        const authz = (status) => JSON.stringify({
+            identifier: {type: "dns", value: "example.com"},
+            challenges: [
+                {type: "http-01", url: CHALL, status, token: "tok123"},
+                {type: "dns-01", url: "https://ca/chall/2", status: "pending", token: "tok456"},
+            ],
+        });
+        const reload = () => submitRequest(
+            {env, url: AUTHZ, method: "POST", body: "{}", type: "authorization", parent: ORDER, key: "k1", directoryUrl: DIR});
+
+        stubFetch(env, {body: authz("pending")});
+        await reload();
+        expect(env.objectStore.get("https://ca/chall/2")).toMatchObject({
+            type: "challenge", parent: AUTHZ, key: "k1",
+            resource: {type: "dns-01", status: "pending", token: "tok456"},
+        });
+
+        stubFetch(env, {body: authz("valid")});
+        await reload();
+        expect(env.objectStore.get(CHALL).resource.status).toBe("valid");
+    });
+
+    test("a certificate is stored as its PEM chain, with the alternate chains it links to as children", async () => {
+        const env = await seededEnv();
+        const leaf = "-----BEGIN CERTIFICATE-----\nMIIA\n-----END CERTIFICATE-----";
+        const issuer = "-----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----";
+        stubFetch(env, {
+            body: `${leaf}\n${issuer}\r\n`,
+            headers: {
+                "Content-Type": "application/pem-certificate-chain",
+                Link: '<https://ca/dir>;rel="index", <https://ca/cert/1/alt/1>;rel="alternate"',
+            },
+        });
+        await submitRequest({
+            env, url: "https://ca/cert/1", method: "POST", body: "{}",
+            type: "certificate", parent: ORDER, key: "k1", directoryUrl: DIR,
+        });
+        const cert = load(env, "https://ca/cert/1");
+        expect(cert.resource).toEqual({pem: `${leaf}\n${issuer}\r\n`, chain: [leaf, issuer]});
+        expect(cert.children()).toEqual([{url: "https://ca/cert/1/alt/1", label: "alternate chain", type: "certificate"}]);
+        expect(env.objectStore.get("https://ca/cert/1/alt/1")).toMatchObject(
+            {type: "certificate", parent: "https://ca/cert/1", resource: null});
+    });
+
+    test("the key that signed an order's CSR is remembered across reloads", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "cert1"});
+        stubFetch(env, {body: '{"status":"processing"}'});
+        await submitRequest({env, url: ORDER, method: "POST", body: "{}", type: "order", parent: ACCT, directoryUrl: DIR});
+        expect(env.objectStore.get(ORDER)).toMatchObject({resource: {status: "processing"}, csrKey: "cert1"});
+    });
+});
+
+describe("sendRequest", () => {
+    test("signs with the account key and the pool's nonce, and posts JOSE", async () => {
+        const env = await seededEnv();
+        new NoncePool(env, DIR).add("n1");
+        const calls = stubFetch(env, {
+            status: 201, body: '{"status":"pending"}',
+            headers: {Location: "https://ca/order/2", "Replay-Nonce": "n2"},
+        });
+        const payload = {identifiers: [{type: "dns", value: "example.com"}]};
+        const result = await sendRequest(env, load(env, ACCT).request("newOrder"), payload);
+
+        expect(result.ok).toBe(true);
+        expect(calls[0].url).toBe("https://ca/new-order");
+        expect(calls[0].init.method).toBe("POST");
+        expect(calls[0].init.headers).toEqual({"Content-Type": "application/jose+json"});
+        const jws = JSON.parse(/** @type {string} */ (calls[0].init.body));
+        expect(JSON.parse(unb64url(jws.protected))).toEqual(
+            {alg: "ES256", nonce: "n1", url: "https://ca/new-order", kid: ACCT});
+        expect(JSON.parse(unb64url(jws.payload))).toEqual(payload);
+        expect(env.objectStore.get("https://ca/order/2")).toMatchObject({type: "order", parent: ACCT, key: "k1"});
+        // n1 is spent; the reply's nonce is the only one left.
+        expect(new NoncePool(env, DIR).entries.map((e) => e.nonce)).toEqual(["n2"]);
+    });
+
+    test("POST-as-GET has an empty payload, not an empty object", async () => {
+        const env = await seededEnv();
+        new NoncePool(env, DIR).add("n1");
+        const calls = stubFetch(env, {body: "{}"});
+        await sendRequest(env, load(env, AUTHZ).request("reload"));
+        expect(JSON.parse(/** @type {string} */ (calls[0].init.body)).payload).toBe("");
+    });
+
+    test("refuses to sign without a nonce rather than sending a request doomed to fail", async () => {
+        const env = await seededEnv();
+        await expect(sendRequest(env, load(env, ACCT).request("newOrder"))).rejects.toThrow(/no nonce/);
+    });
+
+    test("an unauthenticated request needs neither nonce nor key", async () => {
+        const env = await seededEnv();
+        const calls = stubFetch(env, {headers: {"Replay-Nonce": "fresh"}});
+        await sendRequest(env, load(env, DIR).request("newNonce"));
+        expect(calls[0]).toEqual({url: "https://ca/new-nonce", init: {method: "HEAD", headers: {}}});
+        expect(new NoncePool(env, DIR).take()).toBe("fresh");
+    });
+});
 
 describe("signText", () => {
     test("signs protected and payload text verbatim, valid JSON or not", async () => {
-        const env = fakeEnv();
+        const env = await seededEnv();
         const protectedText = '{"nonce": "n1",\n  not json at all';
-        const payloadText = "plain text \u00e9 \u2603";
-        const jws = JSON.parse(await signText({env, key: "k", protectedText, payloadText}));
+        const payloadText = "plain text é ☃";
+        const jws = JSON.parse(await signText({env, key: "k1", protectedText, payloadText}));
         expect(unb64url(jws.protected)).toBe(protectedText);
         expect(unb64url(jws.payload)).toBe(payloadText);
 
-        const pair = await env.keyStore.get("k");
+        const pair = await env.keyStore.get("k1");
         const ok = await env.subtle.verify(
             {name: "ECDSA", hash: {name: "SHA-256"}}, pair.publicKey,
             Buffer.from(jws.signature, "base64url"),
@@ -375,145 +363,141 @@ describe("signText", () => {
         expect(ok).toBe(true);
     });
 
-    test("empty payload stays empty (POST-as-GET)", async () => {
+    test("never invents a key: signing with an unknown name fails and stores nothing", async () => {
         const env = fakeEnv();
-        const jws = JSON.parse(await signText({env, key: "k", protectedText: "{}", payloadText: ""}));
-        expect(jws.payload).toBe("");
+        await expect(signText({env, key: "ghost", protectedText: "{}", payloadText: ""})).rejects.toThrow(/no key named ghost/);
+        expect(env.keyStore.list()).toEqual([]);
     });
 });
 
-describe("submitRequest", () => {
-    /**
-     * @param {import("./browserEnv.js").Env} env
-     * @param {{status?: number, headers?: Record<string, string>, body?: string}} reply
-     */
-    function stubFetch(env, reply) {
-        /** @type {Array<{url: string, init: RequestInit}>} */
-        const calls = [];
-        env.fetch = /** @type {any} */ (async (url, init) => {
-            calls.push({url, init});
-            return new Response(reply.body ?? "", {status: reply.status ?? 200, headers: reply.headers ?? {}});
+describe("AcmeOrder.normalizeCsr", () => {
+    test("base64url DER passes through, trimmed", () => {
+        expect(AcmeOrder.normalizeCsr("  abc-_123  ")).toBe("abc-_123");
+    });
+
+    test("PEM becomes unpadded base64url", () => {
+        const pem = "-----BEGIN CERTIFICATE REQUEST-----\nAB+/CD\nEF==\n-----END CERTIFICATE REQUEST-----";
+        expect(AcmeOrder.normalizeCsr(pem)).toBe("AB-_CDEF");
+    });
+});
+
+describe("certificates", () => {
+    test("a body with no certificates in it is an empty chain", () => {
+        expect(AcmeCertificate.ingest("garbage").chain).toEqual([]);
+    });
+
+    test("Link headers: several per header, quoted or bare parameters, any header-name case", () => {
+        expect(parseLinkHeaders([
+            ["Link", "<https://x/a>; rel=alternate"],
+            ["link", '<https://x/b>;rel="up", <https://x/c>;rel="alternate";title="a, b"'],
+            ["content-type", "text/plain"],
+        ])).toEqual([
+            {url: "https://x/a", params: {rel: "alternate"}},
+            {url: "https://x/b", params: {rel: "up"}},
+            {url: "https://x/c", params: {rel: "alternate", title: "a, b"}},
+        ]);
+    });
+
+    test("a certificate stored by an old version as {value, contentType} is read as a PEM chain", () => {
+        const env = fakeEnv();
+        const pem = "-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----";
+        env.objectStore.put({
+            url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER,
+            resource: {value: pem, contentType: "application/pem-certificate-chain"},
         });
-        return calls;
+        expect(load(env, "https://ca/cert/1").resource).toEqual({pem, chain: [pem]});
+        expect(env.objectStore.get("https://ca/cert/1").resource).toEqual({pem, chain: [pem]});
+    });
+});
+
+describe("challenge instructions", () => {
+    /** The copiable strings of a challenge's instructions, plus its expected key authorization. */
+    async function instructionsFor(/** @type {string} */ type) {
+        const env = await seededEnv(type);
+        const thumbprint = await jwkThumbprint(env.subtle, (await env.keyStore.get("k1")).publicKey);
+        const challenge = /** @type {AcmeChallenge} */ (load(env, CHALL));
+        const items = await challenge.instructions();
+        return {env, challenge, keyAuthz: `tok123.${thumbprint}`, copiables: items.map((i) => i.copiable).filter(Boolean)};
     }
 
-    test("unauthenticated GET stores the resource and sends no body", async () => {
-        resetNoncePools();
-        const env = fakeEnv();
-        const calls = stubFetch(env, {
-            body: '{"newNonce":"https://ca/nonce"}',
-            headers: {"Content-Type": "application/json"},
-        });
-        const result = await submitRequest({
-            env, url: "https://ca/dir", method: "GET", body: "ignored",
-            type: "directory", parent: "", name: "CA", directoryUrl: "https://ca/dir",
-        });
-        expect(result.ok).toBe(true);
-        expect(calls[0].init.method).toBe("GET");
-        expect(calls[0].init.body).toBeUndefined();
-        const stored = env.objectStore.get("https://ca/dir");
-        expect(stored.name).toBe("CA");
-        expect(stored.resource.newNonce).toBe("https://ca/nonce");
-        expect(stored.lastRequest.body).toBe("");
+    const sha256 = (/** @type {string} */ s) => new Bun.CryptoHasher("sha256").update(s);
+
+    test("http-01: serve the key authorization at the well-known path", async () => {
+        const {copiables, keyAuthz} = await instructionsFor("http-01");
+        expect(copiables).toEqual(["http://example.com/.well-known/acme-challenge/tok123", keyAuthz]);
     });
 
-    test("type null captures the nonce without storing a resource", async () => {
-        resetNoncePools();
-        const env = fakeEnv();
-        stubFetch(env, {headers: {"Replay-Nonce": "fresh"}});
-        const result = await submitRequest({
-            env, url: "https://ca/nonce", method: "HEAD",
-            type: null, parent: "https://ca/dir", directoryUrl: "https://ca/dir",
-        });
-        expect(result.ok).toBe(true);
-        expect(env.objectStore.get("https://ca/nonce")).toBeUndefined();
-        expect(getNoncePool(env, "https://ca/dir").entries.map(e => e.nonce)).toEqual(["fresh"]);
+    test("dns-01: a TXT record holding the base64url SHA-256 of the key authorization", async () => {
+        const {copiables, keyAuthz} = await instructionsFor("dns-01");
+        expect(copiables).toEqual(["_acme-challenge.example.com", sha256(keyAuthz).digest("base64url")]);
     });
 
-    test("unauthenticated POST sends the body as given", async () => {
-        resetNoncePools();
-        const env = fakeEnv();
-        const calls = stubFetch(env, {status: 400, body: '{"type":"urn:ietf:params:acme:error:malformed"}'});
-        const result = await submitRequest({
-            env, url: "https://ca/new-order", method: "POST",
-            headers: {"Content-Type": "application/json"}, body: '{"identifiers":[]}',
-            type: "order", parent: "https://ca/acct/1", directoryUrl: "https://ca/dir",
-        });
-        expect(result.ok).toBe(false);
-        expect(calls[0].init.body).toBe('{"identifiers":[]}');
-        expect(env.objectStore.get("https://ca/new-order")).toBeUndefined();
+    test("tls-alpn-01: the hex SHA-256 of the key authorization for the acme extension", async () => {
+        const {copiables, keyAuthz} = await instructionsFor("tls-alpn-01");
+        expect(copiables).toEqual(["example.com", sha256(keyAuthz).digest("hex")]);
     });
 
-    test("submitSigned is a JOSE POST through the same path", async () => {
-        resetNoncePools();
-        const env = fakeEnv();
-        const calls = stubFetch(env, {
-            status: 201, body: '{"status":"valid"}',
-            headers: {"Location": "https://ca/acct/1", "Replay-Nonce": "next"},
-        });
-        const result = await submitSigned({
-            env, url: "https://ca/new-acct", signedBody: '{"signed":true}',
-            type: "account", parent: "https://ca/dir", key: "k", directoryUrl: "https://ca/dir",
-        });
-        expect(result.targetUrl).toBe("https://ca/acct/1");
-        expect(calls[0].init.method).toBe("POST");
-        expect(calls[0].init.headers).toEqual({"Content-Type": "application/jose+json"});
-        expect(calls[0].init.body).toBe('{"signed":true}');
-        expect(env.objectStore.get("https://ca/acct/1").resource.status).toBe("valid");
+    test("dns-persist-01: the CA's CAA identity and the account URI, with the wildcard policy when needed", async () => {
+        const {env, challenge, copiables} = await instructionsFor("dns-persist-01");
+        expect(copiables).toEqual(["_validation-persist.example.com", `example-ca.org; accounturi=${ACCT}`]);
+
+        const authz = env.objectStore.get(AUTHZ);
+        env.objectStore.put({...authz, resource: {...authz.resource, wildcard: true}});
+        expect((await challenge.instructions()).at(-1).copiable)
+            .toBe(`example-ca.org; accounturi=${ACCT}; policy=wildcard`);
+    });
+
+    test("without the account key there is nothing to show, and no key is made up", async () => {
+        const {env, challenge} = await instructionsFor("http-01");
+        env.keyStore.delete("k1");
+        expect(await challenge.instructions()).toEqual([]);
+        expect(env.keyStore.list()).toEqual([]);
     });
 });
 
-describe("deleteObjectTree", () => {
-    function seed() {
-        resetNoncePools();
-        const env = fakeEnv();
-        const put = (url, type, parent) => env.objectStore.put({url, type, name: "", parent, resource: {}});
-        put("https://a/dir", "directory", "");
-        put("https://a/acct", "account", "https://a/dir");
-        put("https://a/order", "order", "https://a/acct");
-        put("https://a/authz", "authorization", "https://a/order");
-        put("https://a/chall", "challenge", "https://a/authz");
-        put("https://a/cert", "certificate", "https://a/order");
-        put("https://b/dir", "directory", "");
-        put("https://b/acct", "account", "https://b/dir");
-        getNoncePool(env, "https://a/dir").add("n1");
+describe("deleting", () => {
+    const urls = (env) => Array.from(env.objectStore.list(), ([u]) => u).sort();
+
+    async function seed() {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER, resource: {}});
+        env.objectStore.put({url: "https://b/dir", type: "directory", name: "", parent: "", resource: {}});
+        env.objectStore.put({url: "https://b/acct", type: "account", name: "", parent: "https://b/dir", resource: {}});
+        new NoncePool(env, DIR).add("n1");
         return env;
     }
-    const urls = (env) => Array.from(env.objectStore.list()).map(([u]) => u).sort();
 
-    test("deleting an order removes its descendants only", () => {
-        const env = seed();
-        expect(deleteObjectTree(env, "https://a/order")).toBe(4);
-        expect(urls(env)).toEqual([
-            "https://a/acct", "https://a/dir", "https://a/dir/nonces", "https://b/acct", "https://b/dir"]);
+    test("an order takes its authorizations, challenges and certificate with it, and nothing else", async () => {
+        const env = await seed();
+        expect(deleteObjectTree(env, ORDER)).toBe(4);
+        expect(urls(env)).toEqual(["https://b/acct", "https://b/dir", ACCT, DIR, `${DIR}/nonces`]);
     });
 
-    test("deleting a directory removes everything under it, including its nonce pool", () => {
-        const env = seed();
-        expect(deleteObjectTree(env, "https://a/dir")).toBe(7);
+    test("a directory takes everything under it, nonce pool included, and leaves other directories alone", async () => {
+        const env = await seed();
+        deleteObjectTree(env, DIR);
         expect(urls(env)).toEqual(["https://b/acct", "https://b/dir"]);
-        // The pool is really gone: a fresh one starts empty and nothing was written back.
-        expect(getNoncePool(env, "https://a/dir").entries).toEqual([]);
-        expect(env.objectStore.get("https://a/dir/nonces")).toBeUndefined();
+        expect(new NoncePool(env, DIR).entries).toEqual([]);
     });
 
-    test("deleting just the nonce pool empties it", () => {
-        const env = seed();
-        expect(deleteObjectTree(env, "https://a/dir/nonces")).toBe(1);
-        expect(getNoncePool(env, "https://a/dir").entries).toEqual([]);
-        expect(env.objectStore.get("https://a/dir")).toBeDefined();
+    test("deleting just the nonce pool empties it and keeps the directory", async () => {
+        const env = await seed();
+        deleteObjectTree(env, new NoncePool(env, DIR).url);
+        expect(new NoncePool(env, DIR).entries).toEqual([]);
+        expect(env.objectStore.get(DIR)).toBeDefined();
     });
 
-    test("objectTree lists parents before children with depths", () => {
-        const env = seed();
-        expect(objectTree(env, "https://a/acct").map(e => [e.object.type, e.depth])).toEqual([
+    test("objectTree previews a delete: parents before children, with depths", async () => {
+        const env = await seed();
+        expect(objectTree(env, ACCT).map((e) => [e.object.type, e.depth])).toEqual([
             ["account", 0], ["order", 1], ["authorization", 2], ["challenge", 3], ["certificate", 2]]);
-        expect(objectTree(env, "")).toEqual([]);
     });
 
-    test("a URL that isn't stored removes nothing", () => {
-        const env = seed();
+    test("a URL that isn't stored removes nothing", async () => {
+        const env = await seed();
+        const before = urls(env);
         expect(deleteObjectTree(env, "https://nope")).toBe(0);
-        expect(urls(env).length).toBe(9);
+        expect(deleteObjectTree(env, "")).toBe(0);
+        expect(urls(env)).toEqual(before);
     });
 });

@@ -1,4 +1,6 @@
-import {getOrCreateKey, protect, sign, signRaw, thumbprint} from "./jws.js";
+import {protect, sign} from "./jws.js";
+import {jwkThumbprint} from "./keys.js";
+import {b64url} from "./encoding.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -7,130 +9,91 @@ import {getOrCreateKey, protect, sign, signRaw, thumbprint} from "./jws.js";
  * @typedef {import("./jws.js").JwsProtected} JwsProtected
  */
 
+// ---------------------------------------------------------------------------
+// Nonces
+// ---------------------------------------------------------------------------
+
 /**
  * @typedef {Object} NonceEntry
  * @property {string} nonce
  * @property {number | null} timestamp
  */
 
-/** Sentinel returned by NoncePool.take() when the pool is empty. */
-export const NO_NONCE_SENTINEL = "no-nonces-run-new-nonce";
-
-/** Builds the storage URL for a directory's nonce pool. */
-export function nonceStorageUrl(/** @type {string} */ directoryUrl) {
-    return `${directoryUrl}/nonces`;
-}
-
 /**
- * Per-directory pool of replay nonces, mirrored to the ObjectStore so it shows
- * up in the treeview and survives reloads. Persistence shape stays as a
- * `nonces`-typed StoredObject with `{resource: {nonces: NonceEntry[]}}`.
+ * A directory's pool of replay nonces. The pool is a view over one synthetic
+ * `nonces` object in the ObjectStore (`{resource: {nonces: NonceEntry[]}}`,
+ * parented to the directory), which is what puts it in the treeview and keeps
+ * it across reloads. It holds no state of its own, so any two instances for
+ * the same directory agree.
  */
 export class NoncePool {
-    /**
-     * @param {Env} env
-     * @param {string} directoryUrl
-     * @param {NonceEntry[]} entries
-     */
-    constructor(env, directoryUrl, entries) {
-        /** @type {Env} */
+    /** @param {Env} env @param {string} directoryUrl */
+    constructor(env, directoryUrl) {
         this.env = env;
         this.directoryUrl = directoryUrl;
-        /** @type {NonceEntry[]} */
-        this.entries = entries;
     }
 
-    /**
-     * Hydrate from the ObjectStore, migrating any legacy string-only entries.
-     * @param {Env} env
-     * @param {string} directoryUrl
-     * @returns {NoncePool}
-     */
-    static load(env, directoryUrl) {
-        const stored = env.objectStore.get(nonceStorageUrl(directoryUrl));
-        const raw = (stored && stored.resource && Array.isArray(stored.resource.nonces))
-            ? stored.resource.nonces : [];
-        const entries = raw.map(/** @returns {NonceEntry} */ (n) =>
-            typeof n === 'string' ? {nonce: n, timestamp: null} : n
-        );
-        return new NoncePool(env, directoryUrl, entries);
+    /** Where the pool lives in the ObjectStore. */
+    get url() { return `${this.directoryUrl}/nonces`; }
+
+    /** Oldest first. Entries stored before timestamps existed are bare strings. @returns {NonceEntry[]} */
+    get entries() {
+        const nonces = this.env.objectStore.get(this.url)?.resource?.nonces;
+        if (!Array.isArray(nonces)) return [];
+        return nonces.map((n) => typeof n === 'string' ? {nonce: n, timestamp: null} : n);
+    }
+
+    /** @param {NonceEntry[]} entries */
+    #write(entries) {
+        this.env.objectStore.put({
+            url: this.url,
+            type: 'nonces',
+            name: `Nonce Pool (${entries.length})`,
+            parent: this.directoryUrl,
+            resource: {nonces: entries},
+        });
     }
 
     /** @param {string} nonce @param {number} [timestamp] */
     add(nonce, timestamp = Date.now()) {
-        this.entries.push({nonce, timestamp});
-        this.persist();
+        this.#write([...this.entries, {nonce, timestamp}]);
     }
 
-    /**
-     * Pull a nonce out of the pool. Returns the sentinel if empty so callers
-     * still send a request and get a fresh nonce in the response headers.
-     * @returns {string}
-     */
+    /** Remove and return the newest nonce, or null if the pool is empty. */
     take() {
-        if (this.entries.length === 0) {
-            return NO_NONCE_SENTINEL;
-        }
-        const entry = this.entries.pop();
-        this.persist();
-        return entry.nonce;
+        const entries = this.entries;
+        const newest = entries.pop();
+        if (!newest) return null;
+        this.#write(entries);
+        return newest.nonce;
     }
 
-    /** @param {string} nonce */
+    /** @param {string} nonce @returns {boolean} whether it was in the pool */
     delete(nonce) {
-        const idx = this.entries.findIndex(e => e.nonce === nonce);
-        if (idx >= 0) {
-            this.entries.splice(idx, 1);
-            this.persist();
-            return true;
-        }
-        return false;
-    }
-
-    persist() {
-        this.env.objectStore.put({
-            url: nonceStorageUrl(this.directoryUrl),
-            type: 'nonces',
-            name: `Nonce Pool (${this.entries.length})`,
-            parent: this.directoryUrl,
-            resource: {nonces: this.entries},
-        });
-    }
-
-    /**
-     * Harvest a Replay-Nonce header into the pool, if present.
-     * @param {Headers} headers
-     */
-    captureFromHeaders(headers) {
-        const nonce = headers.get('replay-nonce');
-        if (nonce !== null) {
-            this.add(nonce);
-        }
+        const entries = this.entries;
+        const rest = entries.filter((e) => e.nonce !== nonce);
+        if (rest.length === entries.length) return false;
+        this.#write(rest);
+        return true;
     }
 }
 
-/** @type {Map<string, Map<string, NoncePool>>} */
-const poolRegistries = new Map();
+// ---------------------------------------------------------------------------
+// The object tree
+// ---------------------------------------------------------------------------
 
 /**
- * Get-or-create the NoncePool for a (env, directoryUrl) pair. Pools are
- * memoized per Env so multiple consumers in the same process share state.
- * @param {Env} env
- * @param {string} directoryUrl
- * @returns {NoncePool}
+ * URL of the nearest object of `type` at or above `url` in the parent tree.
+ * @param {ObjectStore} store
+ * @param {string} url
+ * @param {string} type
+ * @returns {string | null}
  */
-export function getNoncePool(env, directoryUrl) {
-    let perEnv = poolRegistries.get(/** @type {any} */ (env));
-    if (!perEnv) {
-        perEnv = new Map();
-        poolRegistries.set(/** @type {any} */ (env), perEnv);
+export function findAncestor(store, url, type) {
+    for (let cur = store.get(url); cur; cur = store.get(cur.parent)) {
+        if (cur.type === type) return cur.url;
     }
-    let pool = perEnv.get(directoryUrl);
-    if (!pool) {
-        pool = NoncePool.load(env, directoryUrl);
-        perEnv.set(directoryUrl, pool);
-    }
-    return pool;
+    return null;
 }
 
 /**
@@ -144,7 +107,7 @@ export function objectTree(env, url) {
     /** @type {Array<{object: StoredObject, depth: number}>} */
     const out = [];
     if (url === '') return out;
-    const all = Array.from(env.objectStore.list()).map(([, o]) => o);
+    const all = Array.from(env.objectStore.list(), ([, o]) => o);
     const seen = new Set();
     const walk = (/** @type {string} */ u, /** @type {number} */ depth) => {
         if (seen.has(u)) return;
@@ -170,99 +133,46 @@ export function objectTree(env, url) {
  */
 export function deleteObjectTree(env, url) {
     const doomed = objectTree(env, url);
-    const perEnv = poolRegistries.get(/** @type {any} */ (env));
-    for (const {object} of doomed) {
-        // Drop the live pool too, or it would write its entry straight back.
-        if (perEnv && object.type === 'nonces') perEnv.delete(object.parent);
-        env.objectStore.delete(object.url);
-    }
+    for (const {object} of doomed) env.objectStore.delete(object.url);
     return doomed.length;
 }
 
-/** Reset every pool registry — for tests and "Clear Storage". */
-export function resetNoncePools() {
-    poolRegistries.clear();
-}
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
 
 /**
- * Snapshot a `Headers` object as an array of [name, value] pairs for storage.
- * (Headers#entries() is missing from some TS lib targets; iterate manually.)
- * @param {Headers} headers
- * @returns {Array<[string, string]>}
- */
-function headersToArray(headers) {
-    /** @type {Array<[string, string]>} */
-    const out = [];
-    headers.forEach((value, key) => out.push([key, value]));
-    return out;
-}
-
-/**
- * Walk parent chain from the given URL up to the directory.
- * @param {ObjectStore} store
- * @param {string} url
- * @returns {string | null}
- */
-function findDirectoryUrl(store, url) {
-    let cur = store.get(url);
-    let here = url;
-    while (cur && cur.type !== 'directory') {
-        here = cur.parent;
-        cur = store.get(here);
-    }
-    return cur ? cur.url : null;
-}
-
-/**
- * Default JSON body parser. Subclasses override `static ingest` when the wire
- * format isn't JSON (notably `AcmeCertificate`). Takes already-read text so
- * the network layer can capture the raw body for display before parsing.
- * @param {string} text
- * @param {string | null} _contentType
- */
-function defaultIngest(text, _contentType) {
-    return text === '' ? null : JSON.parse(text);
-}
-
-/**
- * @typedef {Object} BuildSignedOpts
- * @property {Env} env
+ * What one method on one object sends, and where the reply goes in the tree.
+ * `AcmeObject.request(method)` builds these; the browser composer, the CLI and
+ * `sendRequest` all start from one.
+ * @typedef {Object} AcmeRequest
  * @property {string} url
- * @property {string} key - keystore name to sign with
- * @property {string | null} kid - account URL, or null to embed jwk
- * @property {string} nonce
- * @property {object | string} payload
+ * @property {boolean} authenticated - a signed JWS POST, or a plain HTTP request
+ * @property {string} method - HTTP method ('POST' whenever authenticated)
+ * @property {any} payload - the least the server accepts: '' for POST-as-GET, else an object to fill in
+ * @property {string} key - name of the signing key; '' if the object doesn't know one
+ * @property {string | null} kid - account URL, or null to embed the public JWK
+ * @property {string | null} directoryUrl - whose nonce pool to draw from and refill
+ * @property {string | null} type - storage type of the reply; null when there is nothing to store
+ * @property {string} parent - parent of the stored reply
+ * @property {string} name - name of the stored reply
  */
 
-/**
- * @typedef {Object} BuildSignedResult
- * @property {JwsProtected} protectedData
- * @property {string} signedBody
- */
-
-/**
- * Build the JWS protected header + signed body for a request, without sending.
- * Used by the requester UI to live-update the editable preview as the form
- * changes.
- * @param {BuildSignedOpts} opts
- * @returns {Promise<BuildSignedResult>}
- */
-export async function buildSigned({env, url, key: keyName, kid, nonce, payload}) {
-    const key = await getOrCreateKey(env.keyStore, env.subtle, keyName);
-    const protectedData = await protect(env.subtle, key, kid, nonce, url);
-    const signedBody = await sign(env.subtle, key, protectedData, payload);
-    return {protectedData, signedBody};
+/** @param {Env} env @param {string} name */
+async function loadKey(env, name) {
+    const key = name ? await env.keyStore.get(name) : null;
+    if (!key) throw new Error(name ? `no key named ${name}` : 'no signing key chosen');
+    return key;
 }
 
 /**
- * Build just the protected header for a request. The composer UI shows this
- * as editable text and signs whatever the text ends up being via `signText`.
+ * Build the protected header for a request. The composer shows this as
+ * editable text and signs whatever the text ends up being via `signText`.
  * @param {{env: Env, url: string, key: string, kid: string | null, nonce: string}} opts
  * @returns {Promise<JwsProtected>}
  */
-export async function buildProtected({env, url, key: keyName, kid, nonce}) {
-    const key = await getOrCreateKey(env.keyStore, env.subtle, keyName);
-    return await protect(env.subtle, key, kid, nonce, url);
+export async function buildProtected({env, url, key, kid, nonce}) {
+    return protect(env.subtle, await loadKey(env, key), kid, nonce, url);
 }
 
 /**
@@ -271,46 +181,28 @@ export async function buildProtected({env, url, key: keyName, kid, nonce}) {
  * @param {{env: Env, key: string, protectedText: string, payloadText: string}} opts
  * @returns {Promise<string>}
  */
-export async function signText({env, key: keyName, protectedText, payloadText}) {
-    const key = await getOrCreateKey(env.keyStore, env.subtle, keyName);
-    return await signRaw(env.subtle, key, protectedText, payloadText);
+export async function signText({env, key, protectedText, payloadText}) {
+    return sign(env.subtle, await loadKey(env, key), protectedText, payloadText);
 }
-
-/**
- * @typedef {Object} RequestOpts
- * @property {Env} env
- * @property {string} url
- * @property {string} method - 'POST' for signed requests; GET/HEAD/POST for unauthenticated ones
- * @property {Record<string, string>} [headers]
- * @property {string} [body] - ignored for GET and HEAD
- * @property {string | null} type - storage type for the resulting object; null/'' to send without persisting (e.g. newNonce)
- * @property {string} parent
- * @property {string} [name]
- * @property {string} [key] - signing key name to persist alongside the resource
- * @property {string} [directoryUrl] - directory whose nonce pool gets the next replay-nonce
- * @property {(text: string, contentType: string | null) => any} [ingest]
- * @property {(resource: any, targetUrl: string) => void} [postProcess]
- */
 
 /**
  * @typedef {Object} SubmitOpts
  * @property {Env} env
- * @property {string} url - target POST URL (may differ from the URL inside the signed protected header — caller's choice)
- * @property {string} signedBody
- * @property {string} type - storage type for the resulting object
+ * @property {string} url
+ * @property {string} method
+ * @property {Record<string, string>} [headers]
+ * @property {string} [body] - ignored for GET and HEAD
+ * @property {string | null} type - storage type for the reply; null to send without storing (e.g. newNonce)
  * @property {string} parent
  * @property {string} [name]
- * @property {string} [key] - signing key name to persist alongside the resource
- * @property {string} [directoryUrl] - directory whose nonce pool gets the next replay-nonce
- * @property {(text: string, contentType: string | null) => any} [ingest]
- * @property {(resource: any, targetUrl: string) => void} [postProcess]
+ * @property {string} [key] - signing key name to record on the stored object
+ * @property {string | null} [directoryUrl] - directory whose nonce pool gets the reply's Replay-Nonce
  */
 
 /**
  * @typedef {Object} SubmitResult
  * @property {boolean} ok
- * @property {Response} response
- * @property {string} targetUrl
+ * @property {string} targetUrl - where the reply was (or would have been) stored: its Location, else the request URL
  * @property {any} resource
  * @property {import("./storage.js").HttpRequestRecord} lastRequest
  * @property {import("./storage.js").HttpResponseRecord} lastResponse
@@ -318,103 +210,79 @@ export async function signText({env, key: keyName, protectedText, payloadText}) 
 
 /**
  * Send one HTTP request, signed or not: capture the exchange, harvest any
- * Replay-Nonce, parse the body via the type's ingest, and persist on success.
- * This is the only function that talks to the network on behalf of the UI.
- * @param {RequestOpts} opts
+ * Replay-Nonce, and on success store the reply (parsed by its type's `ingest`)
+ * along with each child it names (a stub, unless the reply embeds the child).
+ * Every request goes through here.
+ * @param {SubmitOpts} opts
  * @returns {Promise<SubmitResult>}
  */
-export async function submitRequest(opts) {
-    const {env, url, method, type, parent, name = '', key: keyName} = opts;
-    const reqHeaders = opts.headers || {};
+export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', key, directoryUrl}) {
     const hasBody = method !== 'GET' && method !== 'HEAD';
-    const body = hasBody ? (opts.body || '') : '';
-    const Cls = type ? TYPE_REGISTRY[type] : undefined;
-    const ingest = opts.ingest || (Cls ? Cls.ingest : defaultIngest);
-    const directoryUrl = opts.directoryUrl || findDirectoryUrl(env.objectStore, parent) || parent;
-    const pool = getNoncePool(env, directoryUrl);
+    const lastRequest = {method, url, headers, body: hasBody ? body : ''};
+    const response = await env.fetch(url, hasBody ? {method, headers, body} : {method, headers});
 
-    const lastRequest = {method, url, headers: reqHeaders, body};
+    const nonce = response.headers.get('Replay-Nonce');
+    if (nonce !== null && directoryUrl) new NoncePool(env, directoryUrl).add(nonce);
 
-    /** @type {RequestInit} */
-    const init = {method, headers: reqHeaders};
-    if (hasBody) init.body = body;
-    const response = await env.fetch(url, init);
-    pool.captureFromHeaders(response.headers);
-
-    const respText = await response.text();
-    const contentType = response.headers.get('Content-Type');
+    const text = await response.text();
     const lastResponse = {
         status: response.status,
         statusText: response.statusText,
-        headers: headersToArray(response.headers),
-        body: respText,
-        contentType,
+        headers: [...response.headers],
+        body: text,
+        contentType: response.headers.get('Content-Type'),
     };
 
     const targetUrl = response.headers.get('Location') || url;
     let resource = null;
     if (response.ok && type) {
-        resource = ingest(respText, contentType);
+        resource = classFor(type).ingest(text);
         // `csrKey` (which key signed this order's CSR) isn't part of any
         // response, so carry it over from the object being replaced.
-        const previous = env.objectStore.get(targetUrl);
-        env.objectStore.put({
-            url: targetUrl, type, name, parent,
-            resource, key: keyName, lastRequest, lastResponse,
-            ...(previous && previous.csrKey ? {csrKey: previous.csrKey} : {}),
-        });
-        if (opts.postProcess) opts.postProcess(resource, targetUrl);
+        const csrKey = env.objectStore.get(targetUrl)?.csrKey;
+        /** @type {StoredObject} */
+        const stored = {
+            url: targetUrl, type, name, parent, resource, key, lastRequest, lastResponse,
+            ...(csrKey ? {csrKey} : {}),
+        };
+        env.objectStore.put(stored);
+        for (const child of fromStored(stored, env).children()) {
+            const existing = env.objectStore.get(child.url);
+            // A child we hold is only touched when the reply carries a newer copy of it.
+            if (existing && child.resource === undefined) continue;
+            env.objectStore.put({
+                url: child.url, type: child.type, name: '', parent: targetUrl, key,
+                ...existing, resource: child.resource ?? null,
+            });
+        }
     }
 
-    return {ok: response.ok, response, targetUrl, resource, lastRequest, lastResponse};
+    return {ok: response.ok, targetUrl, resource, lastRequest, lastResponse};
 }
 
-/**
- * POST a signed JWS body. Thin wrapper over `submitRequest`.
- * @param {SubmitOpts} opts
- * @returns {Promise<SubmitResult>}
- */
-export function submitSigned(opts) {
-    const {signedBody, ...rest} = opts;
-    return submitRequest({
-        ...rest,
-        method: 'POST',
-        headers: {'Content-Type': 'application/jose+json'},
-        body: signedBody,
-    });
-}
+/** Headers for a body of signed JWS. */
+export const JOSE_HEADERS = {'Content-Type': 'application/jose+json'};
 
 /**
- * @typedef {Object} PostSignedOpts
- * @property {Env} env
- * @property {string} url
- * @property {string} key
- * @property {string | null} kid
- * @property {object | string} payload
- * @property {string} type
- * @property {string} parent
- * @property {string} [name]
- * @property {(text: string, contentType: string | null) => any} [ingest]
- * @property {(resource: any, targetUrl: string) => void} [postProcess]
- */
-
-/**
- * Convenience wrapper: take a nonce, build the signed body, submit, persist.
- * Used by class methods (AcmeDirectory.newOrder etc.) when the caller doesn't
- * need to expose the intermediate signed body for editing.
- * @param {PostSignedOpts} opts
+ * Send a request as described, with no hand-editing: sign it with the newest
+ * nonce in the pool if it is authenticated. For the CLI and tests; the browser
+ * composer does these steps one at a time so each can be edited.
+ * @param {Env} env
+ * @param {AcmeRequest} request
+ * @param {any} [payload] - defaults to the request's own
  * @returns {Promise<SubmitResult>}
  */
-export async function postSigned(opts) {
-    const {env, url, key: keyName, kid, payload, type, parent, name = ''} = opts;
-    const directoryUrl = findDirectoryUrl(env.objectStore, parent) || parent;
-    const pool = getNoncePool(env, directoryUrl);
-    const nonce = pool.take();
-    const {signedBody} = await buildSigned({env, url, key: keyName, kid, nonce, payload});
-    return await submitSigned({
-        env, url, signedBody, type, parent, name, key: keyName,
-        directoryUrl, ingest: opts.ingest, postProcess: opts.postProcess,
+export async function sendRequest(env, request, payload = request.payload) {
+    if (!request.authenticated) return submitRequest({env, ...request});
+    const nonce = new NoncePool(env, request.directoryUrl).take();
+    if (nonce === null) throw new Error(`no nonce for ${request.directoryUrl}: run newNonce first`);
+    const prot = await buildProtected({env, ...request, nonce});
+    const body = await signText({
+        env, key: request.key,
+        protectedText: JSON.stringify(prot),
+        payloadText: payload === '' ? '' : JSON.stringify(payload),
     });
+    return submitRequest({env, ...request, headers: JOSE_HEADERS, body});
 }
 
 // ---------------------------------------------------------------------------
@@ -422,14 +290,36 @@ export async function postSigned(opts) {
 // ---------------------------------------------------------------------------
 
 /**
+ * A resource named by another: listed on its parent's page, and stored when
+ * the parent arrives, as an unfetched stub unless the parent carries it whole.
  * @typedef {Object} ChildRef
  * @property {string} url
  * @property {string} label
+ * @property {string} type - storage type of the child
+ * @property {any} [resource] - the child itself, when the parent's reply embeds it
  */
+
+/** @typedef {Array<[string, string]>} Fields */
+
+/**
+ * [name, value] rows for whichever of `names` the resource has.
+ * @param {any} resource
+ * @param {string[]} names
+ * @returns {Fields}
+ */
+function fields(resource, names) {
+    return names.filter((n) => resource?.[n] !== undefined).map((n) => [n, String(resource[n])]);
+}
+
+/** @param {{type: string, value: string}} identifier */
+export function formatIdentifier(identifier) {
+    return `${identifier.type}:${identifier.value}`;
+}
 
 /**
  * Base class for every ACME resource (directory, account, order, etc.).
- * Subclasses override `displayFields`, `children`, `methodNames`, `ingest`, etc.
+ * Subclasses say what to show (`displayFields`, `children`), what can be done
+ * (`methodNames`, `request`) and how the wire format is read (`ingest`).
  */
 export class AcmeObject {
     /** @param {StoredObject} stored @param {Env} env */
@@ -446,148 +336,167 @@ export class AcmeObject {
     get keyName() { return this.stored.key; }
 
     /**
-     * Parse a raw response body into a JSON-serializable resource.
+     * Parse a response body into a JSON-serializable resource.
      * @param {string} text
-     * @param {string | null} contentType
      * @returns {any}
      */
-    static ingest(text, contentType) { return defaultIngest(text, contentType); }
+    static ingest(text) { return text === '' ? null : JSON.parse(text); }
 
-    /** Walk parent chain to find the owning directory URL. */
-    get directoryUrl() {
-        let url = this.url;
-        let cur = this.env.objectStore.get(url);
-        while (cur && cur.type !== 'directory') {
-            url = cur.parent;
-            cur = this.env.objectStore.get(url);
-        }
-        return cur ? cur.url : null;
+    get directoryUrl() { return findAncestor(this.env.objectStore, this.url, 'directory'); }
+
+    /** The owning account, which is what signed requests about this object use as `kid`. */
+    get accountUrl() { return findAncestor(this.env.objectStore, this.url, 'account'); }
+
+    /** @returns {AcmeDirectory | null} */
+    get directory() {
+        const stored = this.env.objectStore.get(this.directoryUrl || '');
+        return stored ? new AcmeDirectory(stored, this.env) : null;
     }
 
-    /** Walk parent chain to find the owning account URL (if any). */
-    get accountUrl() {
-        let url = this.url;
-        let cur = this.env.objectStore.get(url);
-        while (cur && cur.type !== 'account') {
-            url = cur.parent;
-            cur = this.env.objectStore.get(url);
-        }
-        return cur ? cur.url : null;
-    }
-
-    /** @returns {Array<[string, string]>} */
+    /** @returns {Fields} */
     displayFields() { return []; }
 
     /** @returns {ChildRef[]} */
     children() { return []; }
 
-    /** @returns {string[]} */
+    /** Methods beyond `reload`, which everything has. @returns {string[]} */
     methodNames() { return []; }
 
     /**
-     * Whether a given method should be enabled in the UI. Default: true.
-     * Subclasses override to consult the directory for support.
+     * Whether the server offers this method.
      * @param {string} _name
      * @returns {boolean}
      */
     methodEnabled(_name) { return true; }
 
     /**
-     * Called after a reload/update succeeds, to stitch any referenced child
-     * resources into the object store. Default: noop.
-     * @param {any} resource
-     * @param {string} targetUrl
+     * The request a method makes. `reload` is a POST-as-GET of the object.
+     * @param {string} method
+     * @returns {AcmeRequest}
      */
-    postReload(resource, targetUrl) { /* override */ }
+    request(method) {
+        if (method === 'reload') return this.signedRequest(this.url, this.type, '');
+        throw new Error(`${this.type} has no ${method} method`);
+    }
 
     /**
-     * POST-as-GET to refresh the resource.
+     * A JWS POST from this object's account whose reply replaces this object.
+     * @param {string} url
+     * @param {string} type
+     * @param {any} payload
+     * @returns {AcmeRequest}
      */
-    reload() {
-        const Cls = /** @type {any} */ (this.constructor);
-        return postSigned({
-            env: this.env,
-            url: this.url,
-            key: this.keyName || '',
-            kid: this.accountUrl,
-            payload: '',
-            type: this.type,
-            parent: this.parent,
-            ingest: Cls.ingest,
-            postProcess: (resource, targetUrl) => this.postReload(resource, targetUrl),
-        });
+    signedRequest(url, type, payload) {
+        return {
+            url, type, payload, parent: this.parent, name: this.name,
+            authenticated: true, method: 'POST',
+            key: this.keyName || '', kid: this.accountUrl, directoryUrl: this.directoryUrl,
+        };
+    }
+}
+
+/**
+ * The ACME directory resource (RFC 8555 §7.1.1): the URLs of the operations
+ * that don't belong to an existing object.
+ */
+export class AcmeDirectory extends AcmeObject {
+    displayFields() {
+        return Object.entries(this.resource?.meta || {}).map(
+            /** @returns {[string, string]} */
+            ([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v, null, 2)]);
+    }
+
+    /** The methods that need no account; the rest are on AcmeAccount. */
+    methodNames() { return ['newNonce', 'newAccount', 'renewalInfo']; }
+
+    methodEnabled(name) { return this.resource?.[name] !== undefined; }
+
+    /**
+     * @param {string} method
+     * @param {AcmeAccount} [account] - who is asking, for the methods that need an account
+     * @returns {AcmeRequest}
+     */
+    request(method, account) {
+        const url = method === 'reload' ? this.url : this.resource?.[method];
+        if (url === undefined) throw new Error(`directory does not advertise ${method}`);
+        /** @type {AcmeRequest} */
+        const signed = {
+            url, authenticated: true, method: 'POST', payload: {},
+            key: account?.keyName || '', kid: account?.url ?? null, directoryUrl: this.url,
+            type: null, parent: account?.url ?? this.url, name: '',
+        };
+        switch (method) {
+            // Directories and nonces are public: a plain GET and HEAD.
+            case 'reload':
+                return {...signed, authenticated: false, method: 'GET', payload: '', type: 'directory', parent: '', name: this.name};
+            case 'newNonce':
+                return {...signed, authenticated: false, method: 'HEAD', payload: ''};
+            case 'renewalInfo':
+                return {...signed, authenticated: false, method: 'GET', payload: ''};
+            // No account yet, so the key introduces itself.
+            case 'newAccount':
+                return {...signed, kid: null, type: 'account', parent: this.url};
+            case 'newOrder':
+                return {...signed, type: 'order'};
+            case 'newAuthz':
+                return {...signed, type: 'authorization'};
+            // revokeCert and keyChange reply with nothing worth storing.
+            default:
+                return signed;
+        }
     }
 }
 
 /** ACME account (RFC 8555 §7.1.2). */
 export class AcmeAccount extends AcmeObject {
     displayFields() {
-        const r = this.resource || {};
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        for (const f of ['status', 'termsOfServiceAgreed', 'orders']) {
-            if (r[f] !== undefined) fields.push([f, String(r[f])]);
-        }
-        if (Array.isArray(r.contact)) fields.push(['contact', r.contact.join(', ')]);
-        return fields;
+        const r = this.resource;
+        const out = fields(r, ['status', 'termsOfServiceAgreed', 'orders']);
+        if (Array.isArray(r?.contact)) out.push(['contact', r.contact.join(', ')]);
+        return out;
     }
 
-    methodNames() {
-        return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange'];
-    }
+    /** Directory operations, made as this account. */
+    methodNames() { return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange']; }
 
-    methodEnabled(name) {
-        const dir = this.env.objectStore.get(this.directoryUrl || '');
-        return !!(dir && dir.resource && dir.resource[name] !== undefined);
+    methodEnabled(name) { return !!this.directory?.methodEnabled(name); }
+
+    request(method) {
+        if (method === 'reload') return super.request(method);
+        const directory = this.directory;
+        if (!directory) throw new Error(`no directory stored for ${this.url}`);
+        return directory.request(method, this);
     }
 }
 
 /** ACME order (RFC 8555 §7.1.3). */
 export class AcmeOrder extends AcmeObject {
     displayFields() {
-        const r = this.resource || {};
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        for (const f of ['status', 'expires', 'notBefore', 'notAfter', 'finalize', 'certificate']) {
-            if (r[f] !== undefined) fields.push([f, String(r[f])]);
-        }
-        if (Array.isArray(r.identifiers)) {
-            fields.push(['identifiers', r.identifiers.map(/** @param {any} i */ i => `${i.type}:${i.value}`).join(', ')]);
-        }
-        if (r.error) fields.push(['error', JSON.stringify(r.error)]);
-        return fields;
+        const r = this.resource;
+        const out = fields(r, ['status', 'expires', 'notBefore', 'notAfter', 'finalize', 'certificate']);
+        if (Array.isArray(r?.identifiers)) out.push(['identifiers', r.identifiers.map(formatIdentifier).join(', ')]);
+        if (r?.error) out.push(['error', JSON.stringify(r.error)]);
+        return out;
     }
 
     children() {
-        const r = this.resource || {};
+        const r = this.resource;
         /** @type {ChildRef[]} */
         const out = [];
-        if (Array.isArray(r.authorizations)) {
-            for (const u of r.authorizations) out.push({url: u, label: 'authorization'});
+        if (Array.isArray(r?.authorizations)) {
+            for (const url of r.authorizations) out.push({url, label: 'authorization', type: 'authorization'});
         }
-        if (r.certificate) out.push({url: r.certificate, label: 'certificate'});
+        if (r?.certificate) out.push({url: r.certificate, label: 'certificate', type: 'certificate'});
         return out;
     }
 
     methodNames() { return ['finalize']; }
 
-    postReload(resource, targetUrl) {
-        if (!resource) return;
-        if (Array.isArray(resource.authorizations)) {
-            for (const authzUrl of resource.authorizations) {
-                if (this.env.objectStore.get(authzUrl)) continue;
-                this.env.objectStore.put({
-                    url: authzUrl, type: 'authorization', name: '',
-                    parent: targetUrl, resource: null, key: this.keyName,
-                });
-            }
-        }
-        if (resource.certificate && !this.env.objectStore.get(resource.certificate)) {
-            this.env.objectStore.put({
-                url: resource.certificate, type: 'certificate', name: '',
-                parent: targetUrl, resource: null, key: this.keyName,
-            });
-        }
+    methodEnabled(name) { return !!this.resource?.[name]; }
+
+    request(method) {
+        if (method === 'finalize') return this.signedRequest(this.resource.finalize, 'order', {csr: ''});
+        return super.request(method);
     }
 
     /**
@@ -595,66 +504,29 @@ export class AcmeOrder extends AcmeObject {
      * @param {string} csr
      */
     static normalizeCsr(csr) {
-        let v = csr.trim();
-        if (v.startsWith('-----BEGIN')) {
-            v = v
-                .replace(/-----BEGIN CERTIFICATE REQUEST-----/g, '')
-                .replace(/-----END CERTIFICATE REQUEST-----/g, '')
-                .replace(/\s+/g, '');
-            v = v.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-        }
-        return v;
-    }
-
-    /**
-     * @param {string} csr
-     */
-    finalize(csr) {
-        return postSigned({
-            env: this.env,
-            url: this.resource.finalize,
-            key: this.keyName || '',
-            kid: this.accountUrl,
-            payload: {csr: AcmeOrder.normalizeCsr(csr)},
-            type: 'order',
-            parent: this.parent,
-            postProcess: (resource, targetUrl) => this.postReload(resource, targetUrl),
-        });
+        const v = csr.trim();
+        if (!v.startsWith('-----BEGIN')) return v;
+        return v
+            .replace(/-----(BEGIN|END) CERTIFICATE REQUEST-----/g, '')
+            .replace(/\s+/g, '')
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     }
 }
 
 /** ACME authorization (RFC 8555 §7.1.4). */
 export class AcmeAuthorization extends AcmeObject {
     displayFields() {
-        const r = this.resource || {};
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        for (const f of ['status', 'expires', 'wildcard']) {
-            if (r[f] !== undefined) fields.push([f, String(r[f])]);
-        }
-        if (r.identifier) fields.push(['identifier', `${r.identifier.type}:${r.identifier.value}`]);
-        return fields;
-    }
-
-    children() {
-        const r = this.resource || {};
-        /** @type {ChildRef[]} */
-        const out = [];
-        if (Array.isArray(r.challenges)) {
-            for (const ch of r.challenges) out.push({url: ch.url, label: ch.type});
-        }
+        const r = this.resource;
+        const out = fields(r, ['status', 'expires', 'wildcard']);
+        if (r?.identifier) out.push(['identifier', formatIdentifier(r.identifier)]);
         return out;
     }
 
-    postReload(resource, targetUrl) {
-        if (!resource || !Array.isArray(resource.challenges)) return;
-        for (const ch of resource.challenges) {
-            if (this.env.objectStore.get(ch.url)) continue;
-            this.env.objectStore.put({
-                url: ch.url, type: 'challenge', name: '',
-                parent: targetUrl, resource: null, key: this.keyName,
-            });
-        }
+    /** An authorization carries its challenges in full, so they need no fetch of their own. */
+    children() {
+        const challenges = this.resource?.challenges;
+        if (!Array.isArray(challenges)) return [];
+        return challenges.map((ch) => ({url: ch.url, label: ch.type, type: 'challenge', resource: ch}));
     }
 }
 
@@ -664,53 +536,49 @@ export class AcmeAuthorization extends AcmeObject {
  * @property {string} [copiable]
  */
 
+/** @param {SubtleCrypto} subtle @param {string} input */
+async function sha256(subtle, input) {
+    return new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(input)));
+}
+
 /** ACME challenge (RFC 8555 §8). */
 export class AcmeChallenge extends AcmeObject {
     displayFields() {
-        const r = this.resource || {};
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        for (const f of ['type', 'status', 'token', 'validated']) {
-            if (r[f] !== undefined) fields.push([f, String(r[f])]);
-        }
-        if (r.error) fields.push(['error', JSON.stringify(r.error)]);
-        return fields;
+        const r = this.resource;
+        const out = fields(r, ['type', 'status', 'token', 'validated']);
+        if (r?.error) out.push(['error', JSON.stringify(r.error)]);
+        return out;
     }
 
     methodNames() { return ['respond']; }
 
-    /** Look up the authorization's domain (identifier.value). */
-    get authzDomain() {
-        const authz = this.env.objectStore.get(this.parent);
-        return authz?.resource?.identifier?.value || '<domain>';
+    request(method) {
+        if (method === 'respond') return this.signedRequest(this.url, 'challenge', {});
+        return super.request(method);
     }
 
-    /** Compute token.thumbprint. */
+    /** `token.thumbprint` (RFC 8555 §8.1), or null without a token or the account key. */
     async keyAuthorization() {
-        if (!this.keyName) return null;
-        const key = await getOrCreateKey(this.env.keyStore, this.env.subtle, this.keyName);
-        const thumb = await thumbprint(this.env.subtle, key);
-        return `${this.resource.token}.${thumb}`;
+        const token = this.resource?.token;
+        const key = this.keyName ? await this.env.keyStore.get(this.keyName) : null;
+        if (!token || !key) return null;
+        return `${token}.${await jwkThumbprint(this.env.subtle, key.publicKey)}`;
     }
 
     /**
-     * Per-challenge-type instructions as a list of paragraphs and copiable strings.
-     * UI renders; CLI could log. Pure data, no DOM.
+     * What to set up before responding, as paragraphs and copiable strings.
+     * Pure data, no DOM, so the UI and CLI can both present it.
      * @returns {Promise<ChallengeInstruction[]>}
      */
     async instructions() {
         const r = this.resource || {};
-        const domain = this.authzDomain;
+        const authz = this.env.objectStore.get(this.parent)?.resource;
+        const domain = authz?.identifier?.value || '<domain>';
 
         if (r.type === 'dns-persist-01') {
-            const dir = this.env.objectStore.get(this.directoryUrl || '');
-            const caaIdentities = dir?.resource?.meta?.caaIdentities;
-            const caDomain = (caaIdentities && caaIdentities.length > 0) ? caaIdentities[0] : '<ca-caa-domain>';
-            const accountUri = this.accountUrl || '<account-uri>';
-            const authz = this.env.objectStore.get(this.parent);
-            const isWildcard = authz?.resource?.wildcard === true;
-            let value = `${caDomain}; accounturi=${accountUri}`;
-            if (isWildcard) value += '; policy=wildcard';
+            const caDomain = this.directory?.resource?.meta?.caaIdentities?.[0] || '<ca-caa-domain>';
+            let value = `${caDomain}; accounturi=${this.accountUrl || '<account-uri>'}`;
+            if (authz?.wildcard === true) value += '; policy=wildcard';
             return [
                 {text: 'Create a persistent TXT record (does not need to change between renewals):'},
                 {copiable: `_validation-persist.${domain}`},
@@ -718,8 +586,6 @@ export class AcmeChallenge extends AcmeObject {
                 {copiable: value},
             ];
         }
-
-        if (!this.keyName || !r.token) return [];
 
         const keyAuthz = await this.keyAuthorization();
         if (!keyAuthz) return [];
@@ -734,23 +600,22 @@ export class AcmeChallenge extends AcmeObject {
         }
 
         if (r.type === 'dns-01' || r.type === 'dns-account-01') {
-            const b64Val = await sha256b64url(this.env.subtle, keyAuthz);
             return [
                 {text: 'Create a TXT record:'},
                 {copiable: `_acme-challenge.${domain}`},
                 {text: 'Value:'},
-                {copiable: b64Val},
+                {copiable: b64url(await sha256(this.env.subtle, keyAuthz))},
             ];
         }
 
         if (r.type === 'tls-alpn-01') {
-            const hexVal = await sha256hex(this.env.subtle, keyAuthz);
+            const digest = await sha256(this.env.subtle, keyAuthz);
             return [
                 {text: 'Serve a TLS connection on port 443 with ALPN protocol "acme-tls/1". The certificate must have:'},
                 {text: 'Subject Alternative Name (dNSName):'},
                 {copiable: domain},
                 {text: 'A critical ACME extension (OID 1.3.6.1.5.5.7.1.31) containing an ASN.1 DER-encoded OctetString of the SHA-256 digest of the key authorization:'},
-                {copiable: hexVal},
+                {copiable: Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')},
             ];
         }
 
@@ -759,27 +624,15 @@ export class AcmeChallenge extends AcmeObject {
             {copiable: keyAuthz},
         ];
     }
-
-    respond() {
-        return postSigned({
-            env: this.env,
-            url: this.url,
-            key: this.keyName || '',
-            kid: this.accountUrl,
-            payload: {},
-            type: this.type,
-            parent: this.parent,
-        });
-    }
 }
 
 /**
  * Split a PEM bundle into an array of individual certificate blocks.
  * @param {string} pem
+ * @returns {string[]}
  */
 export function splitPemChain(pem) {
-    const matches = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
-    return matches ? matches : [];
+    return pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
 }
 
 /**
@@ -802,15 +655,13 @@ export function parseLinkHeaders(headers) {
         if (name.toLowerCase() !== 'link') continue;
         // Split on commas that precede a `<…>` target, so commas inside quoted
         // params stay with their entry.
-        const parts = value.split(/,(?=\s*<)/);
-        for (const part of parts) {
+        for (const part of value.split(/,(?=\s*<)/)) {
             const m = part.match(/<([^>]+)>\s*(.*)/);
             if (!m) continue;
             /** @type {Record<string, string>} */
             const params = {};
-            const pm = m[2].matchAll(/;\s*([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|([^;\s]*))/g);
-            for (const match of pm) {
-                params[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
+            for (const [, key, quoted, bare] of m[2].matchAll(/;\s*([a-zA-Z][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|([^;\s]*))/g)) {
+                params[key.toLowerCase()] = quoted ?? bare;
             }
             out.push({url: m[1], params});
         }
@@ -820,20 +671,21 @@ export function parseLinkHeaders(headers) {
 
 /** ACME certificate (RFC 8555 §7.4.2). Wire format is application/pem-certificate-chain. */
 export class AcmeCertificate extends AcmeObject {
-    /**
-     * @param {string} text
-     * @param {string | null} _contentType
-     */
-    static ingest(text, _contentType) {
+    /** @param {string} text */
+    static ingest(text) {
         return {pem: text, chain: splitPemChain(text)};
     }
 
     displayFields() {
-        const r = this.resource || {};
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        if (Array.isArray(r.chain)) fields.push(['chain length', String(r.chain.length)]);
-        return fields;
+        /** @type {Fields} */
+        const out = [];
+        if (Array.isArray(this.resource?.chain)) out.push(['chain length', String(this.resource.chain.length)]);
+        return out;
+    }
+
+    /** The alternate chains the server offered alongside this one. */
+    children() {
+        return this.alternateLinks().map((url) => ({url, label: 'alternate chain', type: 'certificate'}));
     }
 
     /**
@@ -843,157 +695,9 @@ export class AcmeCertificate extends AcmeObject {
      * @returns {string[]}
      */
     alternateLinks() {
-        const headers = this.stored.lastResponse?.headers;
-        if (!headers) return [];
-        return parseLinkHeaders(headers)
-            .filter(l => l.params.rel === 'alternate')
-            .map(l => l.url);
-    }
-}
-
-/**
- * @param {SubtleCrypto} subtle
- * @param {string} input
- */
-async function sha256b64url(subtle, input) {
-    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(input));
-    const bytes = new Uint8Array(digest);
-    let s = '';
-    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-/**
- * @param {SubtleCrypto} subtle
- * @param {string} input
- */
-async function sha256hex(subtle, input) {
-    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(input));
-    const bytes = new Uint8Array(digest);
-    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * The ACME directory resource (RFC 8555 §7.1.1). Owns the URLs of all the
- * top-level operations and is the entry point for newAccount/newOrder/etc.
- */
-export class AcmeDirectory extends AcmeObject {
-    displayFields() {
-        /** @type {Array<[string, string]>} */
-        const fields = [];
-        const meta = this.resource?.meta || {};
-        for (const [k, v] of Object.entries(meta)) {
-            fields.push([k, typeof v === 'string' ? v : JSON.stringify(v, null, 2)]);
-        }
-        return fields;
-    }
-
-    methodNames() {
-        return ['newNonce', 'newAccount', 'newOrder', 'newAuthz',
-                'revokeCert', 'keyChange', 'renewalInfo'];
-    }
-
-    methodEnabled(name) {
-        return !!(this.resource && this.resource[name] !== undefined);
-    }
-
-    /** Directories aren't authenticated; use a plain GET. */
-    async reload() {
-        const lastRequest = {method: 'GET', url: this.url, headers: {}, body: ''};
-        const response = await this.env.fetch(this.url);
-        const respText = await response.text();
-        const contentType = response.headers.get('Content-Type');
-        const lastResponse = {
-            status: response.status, statusText: response.statusText,
-            headers: headersToArray(response.headers),
-            body: respText, contentType,
-        };
-        let resource = null;
-        if (response.ok) {
-            resource = JSON.parse(respText);
-            this.env.objectStore.put({...this.stored, resource, lastRequest, lastResponse});
-        }
-        return {ok: response.ok, response, targetUrl: this.url, resource, lastRequest, lastResponse};
-    }
-
-    /**
-     * Plain GET to the newNonce endpoint, harvesting the response header.
-     * @returns {Promise<string | null>} the nonce captured, or null if missing
-     */
-    async newNonce() {
-        const response = await this.env.fetch(this.resource.newNonce);
-        const nonce = response.headers.get('replay-nonce');
-        if (nonce !== null) {
-            getNoncePool(this.env, this.url).add(nonce);
-        }
-        return nonce;
-    }
-
-    /**
-     * @param {object} payload - {termsOfServiceAgreed, contact, onlyReturnExisting}
-     * @param {string} keyName
-     */
-    newAccount(payload, keyName) {
-        return postSigned({
-            env: this.env,
-            url: this.resource.newAccount,
-            key: keyName,
-            kid: null, // embed jwk
-            payload,
-            type: 'account',
-            parent: this.url,
-        });
-    }
-
-    /**
-     * @param {object} payload - {identifiers, profile?, notBefore?, notAfter?}
-     * @param {string} keyName
-     * @param {string} accountUrl
-     */
-    newOrder(payload, keyName, accountUrl) {
-        return postSigned({
-            env: this.env,
-            url: this.resource.newOrder,
-            key: keyName,
-            kid: accountUrl,
-            payload,
-            type: 'order',
-            parent: accountUrl,
-            postProcess: (resource, targetUrl) => {
-                if (Array.isArray(resource.authorizations)) {
-                    for (const authzUrl of resource.authorizations) {
-                        if (this.env.objectStore.get(authzUrl)) continue;
-                        this.env.objectStore.put({
-                            url: authzUrl, type: 'authorization', name: '',
-                            parent: targetUrl, resource: null, key: keyName,
-                        });
-                    }
-                }
-                if (resource.certificate && !this.env.objectStore.get(resource.certificate)) {
-                    this.env.objectStore.put({
-                        url: resource.certificate, type: 'certificate', name: '',
-                        parent: targetUrl, resource: null, key: keyName,
-                    });
-                }
-            },
-        });
-    }
-
-    /**
-     * @param {object} payload
-     * @param {string} keyName
-     * @param {string} accountUrl
-     */
-    newAuthz(payload, keyName, accountUrl) {
-        return postSigned({
-            env: this.env,
-            url: this.resource.newAuthz,
-            key: keyName,
-            kid: accountUrl,
-            payload,
-            type: 'authorization',
-            parent: accountUrl,
-        });
+        return parseLinkHeaders(this.stored.lastResponse?.headers || [])
+            .filter((l) => l.params.rel === 'alternate')
+            .map((l) => l.url);
     }
 }
 
@@ -1007,6 +711,11 @@ const TYPE_REGISTRY = {
     certificate: AcmeCertificate,
 };
 
+/** @param {string} type */
+function classFor(type) {
+    return TYPE_REGISTRY[type] || AcmeObject;
+}
+
 /**
  * Map a StoredObject to its AcmeObject subclass instance. Migrates legacy
  * certificate `{value, contentType}` payloads to `{pem, chain}` in place.
@@ -1015,18 +724,10 @@ const TYPE_REGISTRY = {
  * @returns {AcmeObject}
  */
 export function fromStored(stored, env) {
-    if (stored.type === 'certificate' && stored.resource
-        && typeof stored.resource === 'object'
-        && 'value' in stored.resource && !('pem' in stored.resource)) {
-        const pem = String(stored.resource.value);
-        const migrated = {pem, chain: splitPemChain(pem)};
-        const fixed = {...stored, resource: migrated};
-        env.objectStore.put(fixed);
-        return new AcmeCertificate(fixed, env);
+    const r = stored.resource;
+    if (stored.type === 'certificate' && r && typeof r === 'object' && 'value' in r && !('pem' in r)) {
+        stored = {...stored, resource: AcmeCertificate.ingest(String(r.value))};
+        env.objectStore.put(stored);
     }
-    const Cls = TYPE_REGISTRY[stored.type] || AcmeObject;
-    return new (/** @type {any} */ (Cls))(stored, env);
+    return new (classFor(stored.type))(stored, env);
 }
-
-// re-export jws helpers so consumers only need to import acme.js
-export {getOrCreateKey, protect, sign, signRaw, thumbprint};
