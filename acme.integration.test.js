@@ -14,123 +14,100 @@ import {mkdtempSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {buildNodeEnv} from "./nodeEnv.js";
-import {
-    AcmeDirectory, AcmeAuthorization,
-    getNoncePool, resetNoncePools,
-} from "./acme.js";
+import {AcmeDirectory, NoncePool, fromStored, sendRequest} from "./acme.js";
+import {generateKeyPair} from "./keys.js";
 
 // Pebble uses a self-signed cert; trust it for the duration of these tests.
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
 const PEBBLE_URL = process.env.PEBBLE_DIRECTORY_URL || "https://localhost:14000/dir";
 
-async function isPebbleReachable() {
-    try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 2000);
-        const r = await fetch(PEBBLE_URL, {signal: ctrl.signal});
-        clearTimeout(t);
-        return r.ok;
-    } catch {
-        return false;
-    }
-}
-
-const reachable = await isPebbleReachable();
+const reachable = await fetch(PEBBLE_URL, {signal: AbortSignal.timeout(2000)}).then((r) => r.ok, () => false);
 if (!reachable) {
     console.log(`(skipping pebble integration tests — ${PEBBLE_URL} unreachable)`);
 }
 
 describe.skipIf(!reachable)("ACME flow against pebble", () => {
     /** @type {string} */ let tmpDir;
-    /** @type {string} */ let statePath;
     /** @type {import("./browserEnv.js").Env} */ let env;
 
     beforeAll(() => {
         tmpDir = mkdtempSync(join(tmpdir(), "bugspray-itest-"));
-        statePath = join(tmpDir, "state.json");
-        env = buildNodeEnv({statePath});
-        resetNoncePools();
+        env = buildNodeEnv({statePath: join(tmpDir, "state.json")});
     });
 
     afterAll(() => {
         rmSync(tmpDir, {recursive: true, force: true});
     });
 
+    /**
+     * Run a method on a stored object, the way the CLI does. Pebble rejects a
+     * share of valid nonces on purpose, so retry on badNonce like a real
+     * client: the rejection carries a fresh nonce.
+     * @param {string} url
+     * @param {string} method
+     * @param {any} [payload]
+     * @param {string} [key] - sign with this key rather than the object's own
+     */
+    async function call(url, method, payload, key) {
+        const request = fromStored(env.objectStore.get(url), env).request(method);
+        if (key) request.key = key;
+        for (let attempt = 0; ; attempt++) {
+            const result = await sendRequest(env, request, payload);
+            const badNonce = !result.ok && result.lastResponse.body.includes("badNonce");
+            if (!badNonce || attempt === 5) return result;
+        }
+    }
+
     test("directory → nonce → newAccount → newOrder → reload authz", async () => {
-        // 1. Fetch directory (plain GET, capture any replay-nonce header).
-        const resp = await env.fetch(PEBBLE_URL);
-        expect(resp.ok).toBe(true);
-        const dirJson = await resp.json();
-        env.objectStore.put({
-            url: PEBBLE_URL, name: '', type: 'directory', parent: '', resource: dirJson,
-        });
-        getNoncePool(env, PEBBLE_URL).captureFromHeaders(resp.headers);
-        expect(typeof dirJson.newNonce).toBe('string');
-        expect(typeof dirJson.newAccount).toBe('string');
-        expect(typeof dirJson.newOrder).toBe('string');
+        // 1. Add the directory with a plain GET, as Add Directory and `cli.js directory` do.
+        const blank = new AcmeDirectory({url: PEBBLE_URL, type: 'directory', name: '', parent: '', resource: null}, env);
+        expect((await sendRequest(env, blank.request('reload'))).ok).toBe(true);
+        const directory = env.objectStore.get(PEBBLE_URL).resource;
+        for (const method of ['newNonce', 'newAccount', 'newOrder']) expect(directory[method]).toBeString();
 
-        const dir = new AcmeDirectory(env.objectStore.get(PEBBLE_URL), env);
+        // 2. newNonce fills the pool.
+        expect((await call(PEBBLE_URL, 'newNonce')).ok).toBe(true);
+        expect(new NoncePool(env, PEBBLE_URL).entries.length).toBeGreaterThan(0);
 
-        // 2. Get a fresh nonce so we don't depend on the directory GET returning one.
-        const nonce = await dir.newNonce();
-        expect(typeof nonce).toBe('string');
-        expect(getNoncePool(env, PEBBLE_URL).entries.length).toBeGreaterThan(0);
-
-        // 3. newAccount embeds JWK in protected header (kid=null).
-        const acctResult = await dir.newAccount(
-            {termsOfServiceAgreed: true, contact: ['mailto:test@example.com']},
-            'test-key',
-        );
+        // 3. newAccount, signed by a key the server hasn't seen.
+        await env.keyStore.put('test-key', await generateKeyPair(env.subtle));
+        const acctResult = await call(PEBBLE_URL, 'newAccount',
+            {termsOfServiceAgreed: true, contact: ['mailto:test@example.com']}, 'test-key');
         expect(acctResult.ok).toBe(true);
         const accountUrl = acctResult.targetUrl;
-        expect(accountUrl).toMatch(/^https?:\/\//);
-        const acct = env.objectStore.get(accountUrl);
-        expect(acct.type).toBe('account');
-        expect(acct.parent).toBe(PEBBLE_URL);
-        expect(acct.resource.status).toBe('valid');
+        expect(env.objectStore.get(accountUrl)).toMatchObject({
+            type: 'account', parent: PEBBLE_URL, key: 'test-key', resource: {status: 'valid'},
+        });
 
         // 4. newOrder for an arbitrary identifier; pebble accepts anything.
         const domain = `example-${Date.now()}.test`;
-        const orderResult = await dir.newOrder(
-            {identifiers: [{type: 'dns', value: domain}]},
-            'test-key',
-            accountUrl,
-        );
+        const orderResult = await call(accountUrl, 'newOrder', {identifiers: [{type: 'dns', value: domain}]});
         expect(orderResult.ok).toBe(true);
         const orderUrl = orderResult.targetUrl;
-        const orderStored = env.objectStore.get(orderUrl);
-        expect(orderStored.type).toBe('order');
-        expect(orderStored.parent).toBe(accountUrl);
-        expect(['pending', 'ready']).toContain(orderStored.resource.status);
-        expect(Array.isArray(orderStored.resource.authorizations)).toBe(true);
-        expect(orderStored.resource.authorizations.length).toBe(1);
+        const order = env.objectStore.get(orderUrl);
+        expect(order).toMatchObject({type: 'order', parent: accountUrl});
+        expect(['pending', 'ready']).toContain(order.resource.status);
+        expect(order.resource.authorizations).toHaveLength(1);
 
-        // newOrder's postProcess should have stitched the authz stub into the store.
-        const authzUrl = orderStored.resource.authorizations[0];
-        const authzStub = env.objectStore.get(authzUrl);
-        expect(authzStub).toBeDefined();
-        expect(authzStub.type).toBe('authorization');
-        expect(authzStub.parent).toBe(orderUrl);
-        expect(authzStub.resource).toBeNull();
+        // The order's authorization is in the tree already, waiting to be fetched.
+        const [authzUrl] = order.resource.authorizations;
+        expect(env.objectStore.get(authzUrl)).toMatchObject({type: 'authorization', parent: orderUrl, resource: null});
 
-        // 5. Reload authz (POST-as-GET) to fetch the actual challenges.
-        const authzObj = new AcmeAuthorization(env.objectStore.get(authzUrl), env);
-        const authzResult = await authzObj.reload();
-        expect(authzResult.ok).toBe(true);
+        // 5. Reload the authorization (POST-as-GET) to fetch its challenges.
+        expect((await call(authzUrl, 'reload')).ok).toBe(true);
         const authz = env.objectStore.get(authzUrl);
-        expect(authz.resource.identifier).toEqual({type: 'dns', value: domain});
-        expect(authz.resource.status).toBe('pending');
-        expect(Array.isArray(authz.resource.challenges)).toBe(true);
+        expect(authz.resource).toMatchObject({identifier: {type: 'dns', value: domain}, status: 'pending'});
         expect(authz.resource.challenges.length).toBeGreaterThan(0);
-
-        // postReload should have stitched a challenge stub for each challenge.
         for (const ch of authz.resource.challenges) {
-            const stub = env.objectStore.get(ch.url);
-            expect(stub).toBeDefined();
-            expect(stub.type).toBe('challenge');
-            expect(stub.parent).toBe(authzUrl);
-            expect(stub.key).toBe('test-key');
+            expect(env.objectStore.get(ch.url)).toMatchObject({type: 'challenge', parent: authzUrl, key: 'test-key'});
         }
+
+        // 6. A challenge reloads on its own, signed by the same account.
+        const challengeUrl = authz.resource.challenges[0].url;
+        expect((await call(challengeUrl, 'reload')).ok).toBe(true);
+        const challenge = env.objectStore.get(challengeUrl).resource;
+        expect(challenge.status).toBe('pending');
+        expect(challenge.token).toBeString();
     }, 30000);
 });

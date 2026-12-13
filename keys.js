@@ -8,6 +8,8 @@
 // Like jws.js, `SubtleCrypto` is an explicit parameter, so this runs unchanged
 // in the browser and under Bun.
 
+import {b64url, pemBodyToDer, toPem} from "./encoding.js";
+
 /**
  * @typedef {Object} KeyType
  * @property {string} id - stable identifier, e.g. "ec-p256"
@@ -187,13 +189,6 @@ export async function publicJwk(subtle, publicKey) {
     return out;
 }
 
-/** @param {ArrayBuffer | Uint8Array} bytes */
-function b64url(bytes) {
-    let s = '';
-    for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
-    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 /**
  * RFC 7638 JWK thumbprint (SHA-256, base64url) of the public key.
  * @param {SubtleCrypto} subtle
@@ -259,22 +254,6 @@ export async function keyPairFromPrivateJwk(subtle, privateJwk) {
     return {privateKey, publicKey};
 }
 
-/** @param {string} b64 @returns {Uint8Array<ArrayBuffer>} */
-function fromBase64(b64) {
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-}
-
-/** @param {ArrayBuffer} der @param {string} label */
-function toPem(der, label) {
-    let s = '';
-    for (const b of new Uint8Array(der)) s += String.fromCharCode(b);
-    const body = btoa(s).replace(/(.{64})/g, '$1\n').replace(/\n$/, '');
-    return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
-}
-
 /**
  * Import a private key someone pasted: a private JWK, or a PKCS#8 PEM
  * ("BEGIN PRIVATE KEY"). PKCS#8 doesn't say which WebCrypto algorithm to use,
@@ -303,7 +282,7 @@ export async function importKeyPair(subtle, text) {
         throw new Error(`"${m[1]}" PEM is not supported; convert it to PKCS#8 first `
             + '(openssl pkcs8 -topk8 -nocrypt -in key.pem)');
     }
-    const der = fromBase64(m[2].replace(/\s+/g, ''));
+    const der = pemBodyToDer(m[2]);
 
     /** @type {any[]} */
     const tried = [];

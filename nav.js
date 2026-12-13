@@ -1,120 +1,62 @@
-import {listObjects} from "./storage.js";
-import {renderObject, renderKeysPage, renderKeyPage, listKeyNames, KEYS_ID, keyId} from "./ui.js";
+/**
+ * One row of the treeview. The tree knows nothing about what the rows are:
+ * ui.js builds them from the object store and the key store.
+ * @typedef {Object} TreeNode
+ * @property {string} id
+ * @property {string} parent - id of the parent node; '' for a root
+ * @property {string} label
+ * @property {string} cls - CSS class that gives the row its icon
+ * @property {string} [title] - tooltip
+ * @property {() => void} open - called when the label is clicked
+ */
 
-let selectedUrl = null;
-
-export function setSelectedUrl(url) {
-    selectedUrl = url;
-}
-
-// Call renderTreeview after updating a stored object
-export function renderTreeview() {
-    let root = document.createElement('ul');
-    const objects = Array.from(listObjects());
-
-    // Create all items first
-    const items = new Map();
-    for (const [url, object] of objects) {
-        let child = document.createElement('li');
-        child.className = `${object.type}Nav treeItem`;
-        if (url === selectedUrl) {
-            child.classList.add('selected');
-        }
-
-        let toggle = document.createElement('span');
-        toggle.className = 'toggle';
-        toggle.innerText = '▼';
-        child.appendChild(toggle);
-
-        let label = document.createElement('span');
-        label.className = 'label';
-        label.innerText = object.name !== '' ? object.name : shortLabel(url);
-        label.title = url;
-        child.appendChild(label);
-
-        const list = document.createElement('ul');
-        child.appendChild(list);
-
-        toggle.onclick = (e) => {
-            e.stopPropagation();
-            child.classList.toggle('collapsed');
-            toggle.innerText = child.classList.contains('collapsed') ? '▶' : '▼';
-        };
-
-        label.onclick = () => {
-            renderObject(url, object);
-        }
-
-        items.set(url, { li: child, childrenList: list, parent: object.parent });
-    }
-
-    // Then attach them to parents
-    for (const [url, item] of items) {
-        let parentList;
-        if (item.parent === '') {
-            parentList = root;
-        } else {
-            const parentItem = items.get(item.parent);
-            if (parentItem) {
-                parentList = parentItem.childrenList;
-                parentItem.li.classList.add('hasChildren');
-            } else {
-                console.log(`Failed to find parent for '${url}' ('${item.parent}'), attaching to root`);
-                parentList = root;
-            }
-        }
-        parentList.appendChild(item.li);
-    }
-
-    root.appendChild(keysTree());
-
-    document.getElementById('treeview').replaceChildren(root);
-}
+/** Ids of collapsed nodes, kept here so collapsing survives a redraw. */
+const collapsed = new Set();
 
 /**
- * The "Keys" branch: keys live in the KeyStore, not the object store, and
- * belong to no directory or account, so they get their own root.
+ * Redraw the treeview.
+ * @param {TreeNode[]} nodes
+ * @param {string | null} selectedId
  */
-function keysTree() {
-    const item = (/** @type {string} */ cls, /** @type {string} */ id, /** @type {string} */ text, /** @type {() => void} */ open) => {
+export function renderTreeview(nodes, selectedId) {
+    const root = document.createElement('ul');
+
+    /** @type {Map<string, HTMLLIElement>} */
+    const items = new Map();
+    for (const node of nodes) {
         const li = document.createElement('li');
-        li.className = `${cls} treeItem`;
-        if (id === selectedUrl) li.classList.add('selected');
+        li.className = `${node.cls} treeItem`;
+        li.classList.toggle('selected', node.id === selectedId);
+        li.classList.toggle('collapsed', collapsed.has(node.id));
+
         const toggle = document.createElement('span');
         toggle.className = 'toggle';
-        toggle.innerText = '▼';
+        toggle.innerText = collapsed.has(node.id) ? '▶' : '▼';
+        toggle.onclick = () => {
+            const nowCollapsed = li.classList.toggle('collapsed');
+            if (nowCollapsed) collapsed.add(node.id);
+            else collapsed.delete(node.id);
+            toggle.innerText = nowCollapsed ? '▶' : '▼';
+        };
+
         const label = document.createElement('span');
         label.className = 'label';
-        label.innerText = text;
-        label.onclick = open;
-        const list = document.createElement('ul');
-        li.append(toggle, label, list);
-        toggle.onclick = (e) => {
-            e.stopPropagation();
-            li.classList.toggle('collapsed');
-            toggle.innerText = li.classList.contains('collapsed') ? '▶' : '▼';
-        };
-        return {li, list};
-    };
+        label.innerText = node.label;
+        label.title = node.title || '';
+        label.onclick = node.open;
 
-    const keys = item('keysNav', KEYS_ID, 'Keys', () => renderKeysPage());
-    for (const name of listKeyNames()) {
-        keys.li.classList.add('hasChildren');
-        keys.list.appendChild(item('keyNav', keyId(name), name, () => renderKeyPage(name)).li);
+        li.append(toggle, label, document.createElement('ul'));
+        items.set(node.id, li);
     }
-    return keys.li;
-}
 
-/**
- * Unnamed objects are identified by URL; the last path segment is enough to
- * tell siblings apart (the full URL is in the tooltip and on the page).
- * @param {string} url
- */
-function shortLabel(url) {
-    try {
-        const segments = new URL(url).pathname.split('/').filter(Boolean);
-        return segments.length > 0 ? segments[segments.length - 1] : url;
-    } catch {
-        return url;
+    for (const node of nodes) {
+        const parent = items.get(node.parent);
+        if (node.parent !== '' && !parent) {
+            console.warn(`No parent '${node.parent}' for '${node.id}'; showing it at the root`);
+        }
+        if (parent) parent.classList.add('hasChildren');
+        (parent ? parent.lastElementChild : root).appendChild(items.get(node.id));
     }
+
+    document.getElementById('treeview').replaceChildren(root);
 }

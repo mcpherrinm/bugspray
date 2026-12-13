@@ -7,13 +7,8 @@
     <link rel="stylesheet" href="style.css"/>
     <script type="module">
         import {setup} from "./ui.js";
-        import {initStorage} from "./storage.js";
 
-        document.addEventListener('DOMContentLoaded', async () => {
-            initStorage();
-            setup();
-        })
-
+        document.addEventListener('DOMContentLoaded', setup);
     </script>
 </head>
 <body>

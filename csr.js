@@ -34,6 +34,7 @@
  */
 
 import {generateKeyPair, keyTypeOf} from "./keys.js";
+import {b64url, toPem} from "./encoding.js";
 
 // OIDs we encode by hand. The key's own algorithm identifiers come from the
 // SubjectPublicKeyInfo that WebCrypto exports, and the signatureAlgorithm OID
@@ -312,39 +313,12 @@ export async function buildCsrDer(subtle, keyPair, identifiers) {
 export async function generateKeyAndCsr(subtle, identifiers, typeId) {
     const keyPair = await generateKeyPair(subtle, typeId);
     const der = await buildCsrDer(subtle, keyPair, identifiers);
-    const pkcs8 = new Uint8Array(await subtle.exportKey("pkcs8", keyPair.privateKey));
+    const pkcs8 = await subtle.exportKey("pkcs8", keyPair.privateKey);
     return {
         keyPair,
         der,
-        base64url: toBase64url(der),
-        pem: derToPem(der, "CERTIFICATE REQUEST"),
-        privateKeyPem: derToPem(pkcs8, "PRIVATE KEY"),
+        base64url: b64url(der),
+        pem: toPem(der, "CERTIFICATE REQUEST"),
+        privateKeyPem: toPem(pkcs8, "PRIVATE KEY"),
     };
-}
-
-// ---------------------------------------------------------------------------
-// Encoding helpers
-// ---------------------------------------------------------------------------
-
-/** @param {Uint8Array} bytes @returns {string} */
-function toBase64(bytes) {
-    let s = "";
-    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return btoa(s);
-}
-
-/** Unpadded base64url, matching the encoding ACME expects for the CSR. @param {Uint8Array} bytes */
-export function toBase64url(bytes) {
-    return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/**
- * Wrap DER bytes in a PEM block with 64-character base64 lines.
- * @param {Uint8Array} bytes
- * @param {string} label - e.g. "CERTIFICATE REQUEST" or "PRIVATE KEY"
- * @returns {string}
- */
-export function derToPem(bytes, label) {
-    const body = toBase64(bytes).replace(/(.{64})/g, "$1\n").replace(/\n$/, "");
-    return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
 }

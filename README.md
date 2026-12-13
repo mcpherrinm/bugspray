@@ -12,6 +12,7 @@ Also I don't know Javascript, so it's probably bad.
 This application is intended for testing only.
 
 All keys live in the user's browser, are generated with WebCrypto, and stored
-in IndexDB. This is intended for testing only, so there's no facility for long
-term storage of credentials unless the user does so manually.
+unencrypted in localStorage. This is intended for testing only, so there's no
+facility for long term storage of credentials unless the user exports them
+manually.
 
