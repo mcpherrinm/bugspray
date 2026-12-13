@@ -3,7 +3,7 @@ import {
     NoncePool, NO_NONCE_SENTINEL, nonceStorageUrl, getNoncePool, resetNoncePools,
     AcmeObject, AcmeDirectory, AcmeAccount, AcmeOrder, AcmeAuthorization,
     AcmeChallenge, AcmeCertificate, fromStored, splitPemChain, parseLinkHeaders,
-    signText, submitRequest, submitSigned,
+    signText, submitRequest, submitSigned, deleteObjectTree, objectTree,
 } from "./acme.js";
 import {protect} from "./jws.js";
 
@@ -20,6 +20,7 @@ function fakeEnv() {
             get: (url) => objects.get(url),
             list: () => objects.entries(),
             put: (obj) => { objects.set(obj.url, obj); },
+            delete: (url) => { objects.delete(url); },
             clear: () => { objects.clear(); },
         },
         keyStore: {
@@ -459,5 +460,60 @@ describe("submitRequest", () => {
         expect(calls[0].init.headers).toEqual({"Content-Type": "application/jose+json"});
         expect(calls[0].init.body).toBe('{"signed":true}');
         expect(env.objectStore.get("https://ca/acct/1").resource.status).toBe("valid");
+    });
+});
+
+describe("deleteObjectTree", () => {
+    function seed() {
+        resetNoncePools();
+        const env = fakeEnv();
+        const put = (url, type, parent) => env.objectStore.put({url, type, name: "", parent, resource: {}});
+        put("https://a/dir", "directory", "");
+        put("https://a/acct", "account", "https://a/dir");
+        put("https://a/order", "order", "https://a/acct");
+        put("https://a/authz", "authorization", "https://a/order");
+        put("https://a/chall", "challenge", "https://a/authz");
+        put("https://a/cert", "certificate", "https://a/order");
+        put("https://b/dir", "directory", "");
+        put("https://b/acct", "account", "https://b/dir");
+        getNoncePool(env, "https://a/dir").add("n1");
+        return env;
+    }
+    const urls = (env) => Array.from(env.objectStore.list()).map(([u]) => u).sort();
+
+    test("deleting an order removes its descendants only", () => {
+        const env = seed();
+        expect(deleteObjectTree(env, "https://a/order")).toBe(4);
+        expect(urls(env)).toEqual([
+            "https://a/acct", "https://a/dir", "https://a/dir/nonces", "https://b/acct", "https://b/dir"]);
+    });
+
+    test("deleting a directory removes everything under it, including its nonce pool", () => {
+        const env = seed();
+        expect(deleteObjectTree(env, "https://a/dir")).toBe(7);
+        expect(urls(env)).toEqual(["https://b/acct", "https://b/dir"]);
+        // The pool is really gone: a fresh one starts empty and nothing was written back.
+        expect(getNoncePool(env, "https://a/dir").entries).toEqual([]);
+        expect(env.objectStore.get("https://a/dir/nonces")).toBeUndefined();
+    });
+
+    test("deleting just the nonce pool empties it", () => {
+        const env = seed();
+        expect(deleteObjectTree(env, "https://a/dir/nonces")).toBe(1);
+        expect(getNoncePool(env, "https://a/dir").entries).toEqual([]);
+        expect(env.objectStore.get("https://a/dir")).toBeDefined();
+    });
+
+    test("objectTree lists parents before children with depths", () => {
+        const env = seed();
+        expect(objectTree(env, "https://a/acct").map(e => [e.object.type, e.depth])).toEqual([
+            ["account", 0], ["order", 1], ["authorization", 2], ["challenge", 3], ["certificate", 2]]);
+        expect(objectTree(env, "")).toEqual([]);
+    });
+
+    test("a URL that isn't stored removes nothing", () => {
+        const env = seed();
+        expect(deleteObjectTree(env, "https://nope")).toBe(0);
+        expect(urls(env).length).toBe(9);
     });
 });

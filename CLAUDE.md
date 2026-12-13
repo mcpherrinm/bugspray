@@ -51,6 +51,10 @@ Keys are named entries in the `KeyStore`, independent of any directory or accoun
 
 Directory → Account → Order → Authorization → Challenge, with Certificate hanging off Order. The `parent` field in every `StoredObject` is what drives both the treeview (`nav.js`) and the `directoryUrl` / `accountUrl` walks in `AcmeObject`. If you add a resource type, set `parent` correctly or the item ends up at the root and `nav.js` logs a warning.
 
+### Deleting
+
+Every object, nonce pool and key page has a Delete button at the top right (`pageHead` + `deleteButton` in `ui.js`), and every displayed list of children (an object's Children section, the nonce list, the Keys list) has a ✕ beside each row. Deleting an object goes through `deleteObjectTree` in `acme.js`, which removes it and everything beneath it in the `parent` tree and drops any live `NoncePool` it takes with it. Deletes are confirmed in a popover (`confirmPopover`, native `popover="auto"`, so clicking outside dismisses it) that lists everything that will go, children included (`objectTree`), and has its own Delete button, disabled for the first 100ms. Clear Storage uses the same popover and removes everything: all objects and all keys. Single nonces are disposable and delete immediately. Keys are not objects: deleting a directory or account never deletes a key (only Clear Storage and a key's own Delete do).
+
 ### Request flow end-to-end
 
 1. User clicks a button in the centre pane. `renderRequester` opens the composer in the right-hand panel (`#poster`); requests with parameters also get a form in the centre pane, built by a per-method helper (`newAccountForm`, `newOrderForm`, …) that returns a `getData()` closure yielding the payload.

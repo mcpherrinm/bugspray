@@ -4,7 +4,7 @@ import {buildBrowserEnv} from "./browserEnv.js";
 import {
     getNoncePool, resetNoncePools, fromStored,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    buildProtected, signText, submitRequest,
+    buildProtected, signText, submitRequest, deleteObjectTree, objectTree,
 } from "./acme.js";
 import {buildCsrDer, derToPem} from "./csr.js";
 import {
@@ -28,15 +28,27 @@ export function setup() {
         renderTreeview();
         newDirectory();
     });
-    document.querySelector('button#clear-storage').addEventListener('click', () => {
-        if (!confirm("Are you sure you want to clear all data?")) {
-            return
-        }
-        clearStorage();
-        resetNoncePools();
-        setSelectedUrl(null);
-        renderTreeview();
-        newDirectory();
+    const clearBtn = /** @type {HTMLElement} */ (document.querySelector('button#clear-storage'));
+    clearBtn.addEventListener('click', () => {
+        const roots = Array.from(listObjects()).filter(([, o]) => !o.parent || !getObject(o.parent));
+        const keys = listKeyNames();
+        const items = [
+            ...roots.flatMap(([url]) => objectDeletePlan(url).items),
+            ...keys.map((name) => ({kind: 'key', detail: name})),
+        ];
+        confirmPopover(clearBtn, {
+            heading: items.length ? 'Clear all stored objects and keys?' : 'Clear storage?',
+            items,
+            note: keys.length ? "Private keys can't be recovered." : undefined,
+            confirmText: 'Clear',
+        }, () => {
+            for (const name of keys) env.keyStore.delete(name);
+            clearStorage();
+            resetNoncePools();
+            setSelectedUrl(null);
+            renderTreeview();
+            newDirectory();
+        });
     });
     newDirectory();
 }
@@ -91,6 +103,146 @@ function linkButton(text, onClick) {
     b.className = 'linkBtn';
     b.onclick = onClick;
     return b;
+}
+
+/**
+ * @typedef {Object} DeletePlan
+ * @property {string} heading - the question the popover asks
+ * @property {Array<{kind: string, detail: string, depth?: number}>} items - everything that will go
+ * @property {string} [note] - a consequence worth stating (e.g. what is kept)
+ * @property {string} [confirmText] - label for the popover's button; defaults to "Delete"
+ */
+
+/**
+ * Ask before deleting, in a popover anchored to the button that was clicked.
+ * It lists exactly what will be removed and has its own Delete button, which
+ * sits away from the original click and is disabled for a moment so a
+ * double-click can't go straight through. Clicking elsewhere or pressing
+ * Escape dismisses it (native `popover` light-dismiss).
+ * @param {HTMLElement} anchor
+ * @param {DeletePlan} plan
+ * @param {() => void} onConfirm
+ */
+function confirmPopover(anchor, plan, onConfirm) {
+    const pop = document.createElement('div');
+    pop.className = 'confirmPop';
+    pop.setAttribute('popover', 'auto');
+
+    const list = document.createElement('ul');
+    list.className = 'confirmList';
+    for (const item of plan.items) {
+        const li = document.createElement('li');
+        li.style.paddingLeft = `${(item.depth || 0) * 1}rem`;
+        const kind = element('span', item.kind);
+        kind.className = 'confirmKind';
+        li.append(kind, element('span', item.detail));
+        list.appendChild(li);
+    }
+
+    const go = element('button', plan.confirmText || 'Delete');
+    go.type = 'button';
+    go.className = 'danger solid';
+    go.disabled = true;
+    setTimeout(() => { go.disabled = false; }, 100);
+    go.onclick = () => {
+        pop.hidePopover();
+        onConfirm();
+    };
+    const actions = div(go);
+    actions.className = 'btnRow';
+
+    pop.append(element('h2', plan.heading), list);
+    if (plan.note) pop.appendChild(hintText(plan.note));
+    pop.appendChild(actions);
+
+    pop.addEventListener('toggle', (e) => {
+        if (/** @type {ToggleEvent} */ (e).newState === 'closed') pop.remove();
+    });
+    document.body.appendChild(pop);
+    pop.showPopover();
+
+    // Below the anchor, flipped above or nudged left when it would leave the window.
+    const gap = 6;
+    const edge = 8;
+    const a = anchor.getBoundingClientRect();
+    const p = pop.getBoundingClientRect();
+    let top = a.bottom + gap;
+    if (top + p.height > window.innerHeight - edge) top = Math.max(edge, a.top - gap - p.height);
+    const left = Math.max(edge, Math.min(a.left, window.innerWidth - edge - p.width));
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+}
+
+/**
+ * A delete control. Unless `plan` is omitted (single nonces: disposable), a
+ * click opens the confirmation popover rather than deleting.
+ * @param {string} text - label; pass '✕' with `small` for the per-row form
+ * @param {(() => DeletePlan) | null} plan - describes what would be deleted, evaluated at click time
+ * @param {() => void} onDelete
+ * @param {{small?: boolean, title?: string}} [opts]
+ */
+function deleteButton(text, plan, onDelete, opts = {}) {
+    const b = element('button', text);
+    b.type = 'button';
+    b.className = opts.small ? 'danger small' : 'danger';
+    b.title = opts.title || 'Delete';
+    b.onclick = (e) => {
+        e.stopPropagation();
+        if (plan) confirmPopover(b, plan(), onDelete);
+        else onDelete();
+    };
+    return b;
+}
+
+/** What deleting this object would remove: itself and everything under it. */
+function objectDeletePlan(/** @type {string} */ url) {
+    const tree = objectTree(env, url);
+    const items = tree.map(({object, depth}) => {
+        if (object.type === 'nonces') {
+            const n = (object.resource && object.resource.nonces || []).length;
+            return {kind: 'nonce pool', detail: `${n} nonce${n === 1 ? '' : 's'}`, depth};
+        }
+        return {kind: object.type, detail: object.name ? `${object.name} (${object.url})` : object.url, depth};
+    });
+    const root = tree.length ? tree[0].object : null;
+    const what = !root ? 'object' : (root.type === 'nonces' ? 'nonce pool' : root.type);
+    return {
+        heading: items.length > 1 ? `Delete this ${what} and ${items.length - 1} beneath it?` : `Delete this ${what}?`,
+        items,
+    };
+}
+
+/** What deleting a key would remove, and who would be left unable to sign. */
+function keyDeletePlan(/** @type {string} */ name) {
+    const uses = keyUsage(name).length;
+    return {
+        heading: `Delete key ${name}?`,
+        items: [{kind: 'key', detail: name}],
+        note: uses
+            ? `Still used by ${uses} stored object${uses === 1 ? '' : 's'}, which won't be able to sign without it. The private key can't be recovered.`
+            : "The private key can't be recovered.",
+    };
+}
+
+/** Page title block on the left, the page's Delete button on the right. */
+function pageHead(/** @type {Node} */ title, /** @type {Node} */ del) {
+    const head = div(title, del);
+    head.className = 'pageHead';
+    return head;
+}
+
+/**
+ * Delete a stored object and everything beneath it, then show its parent (or
+ * the Add Directory page if there isn't one).
+ */
+function deleteObjectAndLeave(/** @type {string} */ url) {
+    const stored = getObject(url);
+    const parent = stored ? stored.parent : '';
+    deleteObjectTree(env, url);
+    setSelectedUrl(null);
+    renderTreeview();
+    if (parent && getObject(parent)) viewObject(parent);
+    else newDirectory();
 }
 
 function capitalize(/** @type {string} */ s) {
@@ -201,7 +353,8 @@ function checkbox(form, id, labelText, nextToCheckbox) {
 }
 
 function viewObject(url) {
-    renderObject(url, getObject(url));
+    const object = getObject(url);
+    if (object) renderObject(url, object);
 }
 
 /**
@@ -225,8 +378,20 @@ function renderGeneric(obj) {
     }
     const kids = obj.children();
     if (kids.length > 0) {
-        d.appendChild(section('Children', fieldList(kids.map(
-            ch => [ch.label, linkButton(ch.url, () => viewObject(ch.url))]))));
+        d.appendChild(section('Children', fieldList(kids.map((ch) => {
+            // The resource still names a child after we've deleted our copy of it.
+            if (!getObject(ch.url)) return [ch.label, `${ch.url} (not stored)`];
+            const row = div(
+                linkButton(ch.url, () => viewObject(ch.url)),
+                deleteButton('✕', () => objectDeletePlan(ch.url), () => {
+                    deleteObjectTree(env, ch.url);
+                    renderTreeview();
+                    viewObject(obj.url);
+                }, {small: true, title: `Delete this ${ch.label} and everything under it`}),
+            );
+            row.className = 'btnRow';
+            return [ch.label, row];
+        }))));
     }
     const methods = obj.methodNames();
     if (methods.length > 0) {
@@ -374,14 +539,11 @@ function renderNonces(url, object) {
         let timeText = element('span', item.timestamp ? new Date(item.timestamp).toLocaleString() : 'unknown time');
         timeText.className = 'nonceTime';
 
-        let del = element('button', '✕');
-        del.className = 'nonceDelete danger small';
-        del.title = 'Delete nonce';
-        del.onclick = () => {
+        const del = deleteButton('✕', null, () => {
             pool.delete(item.nonce);
             renderTreeview();
-            renderObject(url, getObject(url));
-        };
+            renderNoncePage(url);
+        }, {small: true, title: 'Delete nonce'});
 
         li.append(nonceText, timeText, del);
         list.appendChild(li);
@@ -400,8 +562,10 @@ function renderNoncePage(url) {
     if (!object) return;
     const directory = getObject(object.parent);
 
-    const head = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
-    head.className = 'objHeader';
+    const title = div(element('h1', 'Nonce Pool'), objUrl(object.parent));
+    title.className = 'objHeader';
+    const head = pageHead(title, deleteButton('Delete', () => objectDeletePlan(url),
+        () => deleteObjectAndLeave(url), {title: 'Delete every nonce in this pool'}));
 
     const newBtn = element('button', 'newNonce');
     newBtn.type = 'button';
@@ -460,8 +624,10 @@ export async function renderObject(url, object) {
     if (object.name !== '') {
         text = `${object.name} ${text}`
     }
-    const header = div(element('h1', text), objUrl(url));
-    header.className = 'objHeader';
+    const titleBlock = div(element('h1', text), objUrl(url));
+    titleBlock.className = 'objHeader';
+    const header = pageHead(titleBlock, deleteButton('Delete', () => objectDeletePlan(url),
+        () => deleteObjectAndLeave(url), {title: `Delete this ${object.type} and everything under it`}));
 
     const obj = fromStored(object, env);
 
@@ -1041,7 +1207,14 @@ export async function renderKeysPage() {
             what = `unreadable: ${e.message || e}`;
         }
         const uses = keyUsage(name).length;
-        const row = div(keyLink(name), hintText(uses ? `${what}, ${uses} use${uses === 1 ? '' : 's'}` : `${what}, unused`));
+        const row = div(
+            keyLink(name),
+            hintText(uses ? `${what}, ${uses} use${uses === 1 ? '' : 's'}` : `${what}, unused`),
+            deleteButton('✕', () => keyDeletePlan(name), () => {
+                env.keyStore.delete(name);
+                renderKeysPage();
+            }, {small: true, title: `Delete key ${name}`}),
+        );
         row.className = 'btnRow';
         const li = document.createElement('li');
         li.appendChild(row);
@@ -1117,7 +1290,10 @@ export async function renderKeyPage(/** @type {string} */ name) {
     renderTreeview();
     hidePoster();
     const poker = document.getElementById('poker');
-    const h1 = element('h1', `${name} Key`);
+    const h1 = pageHead(element('h1', `${name} Key`), deleteButton('Delete', () => keyDeletePlan(name), () => {
+        env.keyStore.delete(name);
+        renderKeysPage();
+    }, {title: `Delete key ${name}`}));
 
     let info;
     try {
@@ -1168,23 +1344,10 @@ export async function renderKeyPage(/** @type {string} */ name) {
         exportRow.appendChild(b);
     }
 
-    const del = element('button', 'Delete key');
-    del.type = 'button';
-    del.className = 'danger';
-    del.onclick = () => {
-        const warn = uses.length ? ` It is used by ${uses.length} object${uses.length === 1 ? '' : 's'}, which will no longer be able to sign.` : '';
-        if (!confirm(`Delete key ${name}?${warn} This cannot be undone.`)) return;
-        env.keyStore.delete(name);
-        renderKeysPage();
-    };
-    const delRow = div(del);
-    delRow.className = 'btnRow';
-
     poker.replaceChildren(
         h1, fields, usage,
         section('Public key (JWK)', pubArea),
         section('Export', exportRow, exportArea),
-        delRow,
     );
 }
 

@@ -144,7 +144,8 @@ button.danger {
     color: var(--danger);
 }
 
-button.danger:hover {
+button.danger:hover,
+button.danger.solid {
     color: #fff;
     background: var(--danger);
     border-color: var(--danger);
@@ -427,6 +428,56 @@ form {
 }
 
 #poker > button { width: auto; }
+
+/* Delete confirmation, shown in the top layer next to the button that opened it. */
+.confirmPop {
+    position: fixed;
+    inset: auto;
+    width: max-content;
+    max-width: min(36rem, calc(100vw - 1rem));
+    padding: var(--s3);
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.confirmPop:popover-open {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+}
+
+.confirmList {
+    list-style: none;
+    max-height: 16rem;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: var(--fs-sm);
+    line-height: 1.6;
+}
+
+.confirmList li { word-break: break-all; }
+
+.confirmKind {
+    color: var(--muted);
+    margin-right: var(--s2);
+}
+
+.confirmPop .btnRow {
+    justify-content: flex-end;
+    margin-top: var(--s1);
+}
+
+.pageHead {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--s3);
+}
+
+.pageHead > :first-child { min-width: 0; }
 
 .objHeader {
     display: flex;

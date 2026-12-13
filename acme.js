@@ -133,6 +133,52 @@ export function getNoncePool(env, directoryUrl) {
     return pool;
 }
 
+/**
+ * A stored object and everything beneath it in the parent tree, parents before
+ * children, each with its depth below the starting object.
+ * @param {Env} env
+ * @param {string} url
+ * @returns {Array<{object: StoredObject, depth: number}>}
+ */
+export function objectTree(env, url) {
+    /** @type {Array<{object: StoredObject, depth: number}>} */
+    const out = [];
+    if (url === '') return out;
+    const all = Array.from(env.objectStore.list()).map(([, o]) => o);
+    const seen = new Set();
+    const walk = (/** @type {string} */ u, /** @type {number} */ depth) => {
+        if (seen.has(u)) return;
+        seen.add(u);
+        const object = env.objectStore.get(u);
+        if (object) out.push({object, depth});
+        for (const child of all) {
+            if (child.parent === u) walk(child.url, depth + 1);
+        }
+    };
+    walk(url, 0);
+    return out;
+}
+
+/**
+ * Delete a stored object and everything beneath it in the parent tree (a
+ * directory takes its accounts, orders and nonce pool with it; an order its
+ * authorizations and certificate; and so on). Keys are not objects and are
+ * never touched.
+ * @param {Env} env
+ * @param {string} url
+ * @returns {number} how many objects were removed
+ */
+export function deleteObjectTree(env, url) {
+    const doomed = objectTree(env, url);
+    const perEnv = poolRegistries.get(/** @type {any} */ (env));
+    for (const {object} of doomed) {
+        // Drop the live pool too, or it would write its entry straight back.
+        if (perEnv && object.type === 'nonces') perEnv.delete(object.parent);
+        env.objectStore.delete(object.url);
+    }
+    return doomed.length;
+}
+
 /** Reset every pool registry — for tests and "Clear Storage". */
 export function resetNoncePools() {
     poolRegistries.clear();

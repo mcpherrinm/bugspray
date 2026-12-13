@@ -48,6 +48,10 @@ export function buildNodeEnv({statePath}) {
             objects.set(obj.url, obj);
             persistObjects();
         },
+        delete: (url) => {
+            objects.delete(url);
+            persistObjects();
+        },
         clear: () => {
             objects.clear();
             persistObjects();
