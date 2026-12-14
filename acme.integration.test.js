@@ -18,7 +18,7 @@ import {mkdtempSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {buildNodeEnv} from "./nodeEnv.js";
-import {AcmeDirectory, NoncePool, fromStored, sendRequest} from "./acme.js";
+import {AcmeDirectory, NoncePool, fromStored, sendRequest, rekeyAccount} from "./acme.js";
 import {generateKeyPair} from "./keys.js";
 import {generateKeyAndCsr} from "./csr.js";
 
@@ -189,6 +189,20 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         expect(again.ok).toBe(false);
         expect(again.lastResponse.body).toContain('alreadyRevoked');
     }, 60000);
+
+    test("an account changes its key, and the old key stops working", async () => {
+        await env.keyStore.put('second-key', await generateKeyPair(env.subtle, 'ec-p384'));
+        const account = /** @type {import("./acme.js").AcmeAccount} */ (fromStored(env.objectStore.get(accountUrl), env));
+        expect((await call(accountUrl, 'keyChange', await account.keyChangePayload('second-key'))).ok).toBe(true);
+
+        // We haven't recorded the change yet, so this is signed with the old key.
+        const stale = await call(accountUrl, 'reload');
+        expect(stale.ok).toBe(false);
+
+        rekeyAccount(env, accountUrl, 'second-key');
+        expect((await call(accountUrl, 'reload')).ok).toBe(true);
+        expect(env.objectStore.get(accountUrl)).toMatchObject({key: 'second-key', resource: {status: 'valid'}});
+    }, 30000);
 
     test("an account deactivates itself, and can do nothing afterwards", async () => {
         expect((await call(accountUrl, 'deactivate')).ok).toBe(true);

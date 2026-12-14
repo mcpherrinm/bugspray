@@ -1,5 +1,5 @@
 import {protect, sign} from "./jws.js";
-import {jwkThumbprint} from "./keys.js";
+import {jwkThumbprint, keyTypeOf, publicJwk} from "./keys.js";
 import {b64url, pemToB64url, pemToDer} from "./encoding.js";
 import {parseCertificate, ariCertId} from "./x509.js";
 
@@ -517,6 +517,58 @@ export class AcmeAccount extends AcmeObject {
         const directory = this.directory;
         if (!directory) throw new Error(`no directory stored for ${this.url}`);
         return directory.request(method, this);
+    }
+
+    /**
+     * The two halves of the inner JWS of a key change (RFC 8555 §7.3.5), which
+     * the new key signs to show it agrees: a header naming the new key and the
+     * keyChange URL (and no nonce), and a payload naming this account and its
+     * current key.
+     * @param {string} newKeyName
+     * @returns {Promise<{protected: object, payload: object}>}
+     */
+    async keyChangeInner(newKeyName) {
+        const url = this.directory?.resource?.keyChange;
+        if (url === undefined) throw new Error('directory does not advertise keyChange');
+        const newKey = await loadKey(this.env, newKeyName);
+        const oldKey = await loadKey(this.env, this.keyName || '');
+        return {
+            protected: {
+                alg: keyTypeOf(newKey.privateKey).jwsAlg,
+                jwk: await publicJwk(this.env.subtle, newKey.publicKey),
+                url,
+            },
+            payload: {account: this.url, oldKey: await publicJwk(this.env.subtle, oldKey.publicKey)},
+        };
+    }
+
+    /**
+     * The payload of a keyChange request: the inner JWS, signed by the new
+     * key. The request itself is signed by the current key, as usual.
+     * @param {string} newKeyName
+     * @returns {Promise<object>}
+     */
+    async keyChangePayload(newKeyName) {
+        const inner = await this.keyChangeInner(newKeyName);
+        return JSON.parse(await signText({
+            env: this.env, key: newKeyName,
+            protectedText: JSON.stringify(inner.protected), payloadText: JSON.stringify(inner.payload),
+        }));
+    }
+}
+
+/**
+ * Record that an account now signs with another key, once the server has
+ * accepted a key change: on the account and on everything stored under it
+ * that signed with the old one.
+ * @param {Env} env
+ * @param {string} accountUrl
+ * @param {string} newKeyName
+ */
+export function rekeyAccount(env, accountUrl, newKeyName) {
+    const oldKeyName = env.objectStore.get(accountUrl)?.key;
+    for (const {object} of objectTree(env, accountUrl)) {
+        if (object.key === oldKeyName) env.objectStore.put({...object, key: newKeyName});
     }
 }
 
