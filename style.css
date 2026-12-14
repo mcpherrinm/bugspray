@@ -399,6 +399,7 @@ form {
 .authorizationNav > .label::before { content: "🔐 "; }
 .challengeNav > .label::before { content: "🎲 "; }
 .certificateNav > .label::before { content: "📜 "; }
+.renewalInfoNav > .label::before { content: "⏳ "; }
 .noncesNav > .label::before { content: "📦 "; }
 .keysNav > .label::before { content: "🗝️ "; }
 .keyNav > .label::before { content: "🔑 "; }

@@ -39,6 +39,16 @@ export function pemToB64url(text) {
 }
 
 /**
+ * The DER bytes of the first block in a PEM file.
+ * @param {string} pem
+ */
+export function pemToDer(pem) {
+    const m = pem.match(/-----BEGIN [^-]+-----([\s\S]*?)-----END/);
+    if (!m) throw new Error('not PEM');
+    return pemBodyToDer(m[1]);
+}
+
+/**
  * The DER bytes inside a PEM block's base64 body.
  * @param {string} body - base64, whitespace allowed
  * @returns {Uint8Array<ArrayBuffer>}

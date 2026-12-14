@@ -1,6 +1,7 @@
 import {protect, sign} from "./jws.js";
 import {jwkThumbprint} from "./keys.js";
-import {b64url, pemToB64url} from "./encoding.js";
+import {b64url, pemToB64url, pemToDer} from "./encoding.js";
+import {parseCertificate, ariCertId} from "./x509.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -453,7 +454,7 @@ export class AcmeDirectory extends AcmeObject {
     }
 
     /** The methods that need no account; the rest are on AcmeAccount. */
-    methodNames() { return ['newNonce', 'newAccount', 'renewalInfo']; }
+    methodNames() { return ['newNonce', 'newAccount']; }
 
     methodEnabled(name) { return this.resource?.[name] !== undefined; }
 
@@ -477,8 +478,6 @@ export class AcmeDirectory extends AcmeObject {
                 return {...signed, authenticated: false, method: 'GET', payload: '', type: 'directory', parent: '', name: this.name};
             case 'newNonce':
                 return {...signed, authenticated: false, method: 'HEAD', payload: ''};
-            case 'renewalInfo':
-                return {...signed, authenticated: false, method: 'GET', payload: ''};
             // No account yet, so the key introduces itself.
             case 'newAccount':
                 return {...signed, kid: null, type: 'account', parent: this.url};
@@ -731,9 +730,45 @@ export class AcmeCertificate extends AcmeObject {
         return {pem: text, chain: splitPemChain(text)};
     }
 
+    /**
+     * The leaf certificate, read: null if it hasn't been fetched or isn't a
+     * certificate we can read (it is whatever the server sent).
+     * @returns {import("./x509.js").ParsedCertificate | null}
+     */
+    get leaf() {
+        try {
+            return parseCertificate(pemToDer(this.resource.chain[0]));
+        } catch {
+            return null;
+        }
+    }
+
+    /** The leaf's identifier for renewal information and for an order's `replaces` (RFC 9773 §4.1). */
+    get ariCertId() {
+        const leaf = this.leaf;
+        return leaf ? ariCertId(leaf) : null;
+    }
+
+    /** Where the server keeps this certificate's renewal information, if it says it keeps any. */
+    get renewalInfoUrl() {
+        const base = this.directory?.resource?.renewalInfo;
+        const id = this.ariCertId;
+        return typeof base === 'string' && id ? `${base.replace(/\/$/, '')}/${id}` : null;
+    }
+
     displayFields() {
         /** @type {Fields} */
         const out = [];
+        const leaf = this.leaf;
+        if (leaf) {
+            out.push(
+                ['names', leaf.names.map(formatIdentifier).join(', ')],
+                ...(leaf.subject ? [/** @type {[string, string]} */ (['subject', leaf.subject])] : []),
+                ['issuer', leaf.issuer],
+                ['serial', leaf.serialHex],
+                ['notBefore', leaf.notBefore],
+                ['notAfter', leaf.notAfter]);
+        }
         if (Array.isArray(this.resource?.chain)) out.push(['chain length', String(this.resource.chain.length)]);
         return out;
     }
@@ -761,9 +796,13 @@ export class AcmeCertificate extends AcmeObject {
         return order?.csrKey || '';
     }
 
-    /** The alternate chains the server offered alongside this one. */
+    /** The alternate chains the server offered alongside this one, and its renewal information. */
     children() {
-        return this.alternateLinks().map((url) => ({url, label: 'alternate chain', type: 'certificate'}));
+        /** @type {ChildRef[]} */
+        const out = this.alternateLinks().map((url) => ({url, label: 'alternate chain', type: 'certificate'}));
+        const renewalInfo = this.renewalInfoUrl;
+        if (renewalInfo) out.push({url: renewalInfo, label: 'renewalInfo', type: 'renewalInfo'});
+        return out;
     }
 
     /**
@@ -779,6 +818,30 @@ export class AcmeCertificate extends AcmeObject {
     }
 }
 
+/**
+ * A certificate's renewal information (RFC 9773 §4.2): when the server would
+ * like it renewed. Public, so it is fetched with a plain GET.
+ */
+export class AcmeRenewalInfo extends AcmeObject {
+    displayFields() {
+        const r = this.resource;
+        /** @type {Fields} */
+        const out = [];
+        if (r?.suggestedWindow?.start !== undefined) out.push(['window start', String(r.suggestedWindow.start)]);
+        if (r?.suggestedWindow?.end !== undefined) out.push(['window end', String(r.suggestedWindow.end)]);
+        out.push(...fields(r, ['explanationURL']));
+        // How long to wait before asking again (§4.3.2).
+        const retryAfter = this.stored.lastResponse?.headers.find(([name]) => name.toLowerCase() === 'retry-after');
+        if (retryAfter) out.push(['retry after', retryAfter[1]]);
+        return out;
+    }
+
+    request(method) {
+        if (method !== 'reload') return super.request(method);
+        return {...this.signedRequest(this.url, this.type, ''), authenticated: false, method: 'GET'};
+    }
+}
+
 /** @type {Record<string, typeof AcmeObject>} */
 const TYPE_REGISTRY = {
     directory: AcmeDirectory,
@@ -787,6 +850,7 @@ const TYPE_REGISTRY = {
     authorization: AcmeAuthorization,
     challenge: AcmeChallenge,
     certificate: AcmeCertificate,
+    renewalInfo: AcmeRenewalInfo,
 };
 
 /** @param {string} type */
