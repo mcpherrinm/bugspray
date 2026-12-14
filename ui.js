@@ -358,24 +358,35 @@ async function viewObject(/** @type {string} */ url) {
     const reload = div('btnRow', button('Reload', () => openMethod(obj, 'reload')));
 
     if (!obj.resource) {
-        poker().replaceChildren(head, reload, hintText('Not fetched yet.'));
-        hidePoster();
+        // A stub has never been asked for; anything else was, and the answer is on the right.
+        poker().replaceChildren(head, reload, ...(stored.lastResponse ? [] : [hintText('Not fetched yet.')]));
+        showLastExchange(stored);
         return;
     }
 
-    const body = renderGeneric(obj);
-    if (obj instanceof AcmeChallenge) {
-        const items = await obj.instructions();
-        if (selected !== url) return; // the user moved on while we were hashing
-        if (items.length > 0) {
-            body.appendChild(section('Instructions', ...items.map((item) =>
-                item.copiable !== undefined
-                    ? el('input', {type: 'text', readOnly: true, value: item.copiable, className: 'copiable mono'})
-                    : hintText(item.text))));
+    // Whatever the server sent, the page still has its title, Delete, Reload
+    // and the raw resource: enough to see what is wrong and get rid of it.
+    let body;
+    try {
+        body = renderGeneric(obj);
+        if (obj instanceof AcmeChallenge) {
+            const items = await obj.instructions();
+            if (selected !== url) return; // the user moved on while we were hashing
+            if (items.length > 0) {
+                body.appendChild(section('Instructions', ...items.map((item) =>
+                    item.copiable !== undefined
+                        ? el('input', {type: 'text', readOnly: true, value: item.copiable, className: 'copiable mono'})
+                        : hintText(item.text))));
+            }
         }
+    } catch (e) {
+        if (selected !== url) return;
+        console.error(e);
+        body = errorText(`Could not display this ${obj.type}: ${e.message || e}`);
     }
-    const raw = obj instanceof AcmeCertificate
-        ? section('PEM', textarea('rawObject', obj.resource.pem ?? ''))
+    const pem = obj instanceof AcmeCertificate ? obj.resource.pem : undefined;
+    const raw = typeof pem === 'string'
+        ? section('PEM', textarea('rawObject', pem))
         : section('Resource JSON', textarea('rawObject', JSON.stringify(obj.resource, null, 2)));
 
     poker().replaceChildren(head, reload, body, raw);
@@ -405,7 +416,10 @@ function renderGeneric(obj) {
     if (kids.length > 0) {
         d.appendChild(section('Children', fieldList(kids.map((ch) => {
             // The resource still names a child after we've deleted our copy of it.
-            if (!store.get(ch.url)) return [ch.label, `${ch.url} (not stored)`];
+            const kid = store.get(ch.url);
+            if (!kid) return [ch.label, `${ch.url} (not stored)`];
+            // Something else we hold has that URL: it isn't this object's child to open or delete.
+            if (kid.type !== ch.type) return [ch.label, `${ch.url} (stored as ${kid.type})`];
             return [ch.label, div('btnRow',
                 linkButton(ch.url, () => viewObject(ch.url)),
                 deleteButton('✕', () => objectDeletePlan(ch.url), () => {
@@ -469,10 +483,12 @@ function renderNoncePage(url) {
  * @typedef {Object} FormCtx
  * @property {(name: string) => void} setKey - choose the signing key (e.g. one the form just generated)
  * @property {(kid: string) => void} setKid - set the Key ID; '' embeds the signing key's public JWK
+ * @property {() => void} keysChanged - the form added a key to the key store
  * @property {((name: string) => void) | null} onKeyChange - set by a form that mirrors the signing key
- * @property {((url: string) => void) | null} onStored - set by a form with something to record on the stored reply
- * @property {(() => void) | null} onAccepted - set by a form with something to do once the server accepts the
- *   request, whether or not its reply is stored
+ * @property {(() => (result: import("./acme.js").SubmitResult, stored: boolean) => void) | null} onSubmit - set by a
+ *   form that keeps a record of what was sent. Called at Submit, and only when the form's own payload is what is
+ *   going to the request's own URL; it notes what the form holds at that moment and returns what to do with the
+ *   outcome, so that edits to the form while the request is out change nothing.
  */
 
 /**
@@ -666,7 +682,7 @@ function newOrderForm(f, obj) {
 /** Finalize an order with a CSR: pasted in, or generated here from a stored key. @type {FormBuilder} */
 function finalizeForm(f, order, ctx) {
     /** @type {Array<{type: string, value: string}>} */
-    const identifiers = order.resource.identifiers || [];
+    const identifiers = Array.isArray(order.resource?.identifiers) ? order.resource.identifiers : [];
     /** Name of the stored key that signed the CSR now in the form, if we made it. */
     let csrKeyName = null;
 
@@ -691,6 +707,7 @@ function finalizeForm(f, order, ctx) {
             // Let the composer rebuild the payload and signature.
             csrInput.dispatchEvent(new Event('input', {bubbles: true}));
             csrKeyName = name;
+            ctx.keysChanged();
             status.innerText = `CSR signed with ${name} (${keyTypeOf(pair.privateKey).label}).`
                 + (name === order.keyName ? ' That is the account key: expect the CA to reject it.' : '');
         } catch (e) {
@@ -707,8 +724,11 @@ function finalizeForm(f, order, ctx) {
         formRow('CSR (PEM or Base64url-encoded DER)', csrInput));
 
     // Remember which key the certificate will be for (shown on the key's page).
-    ctx.onStored = (url) => {
-        if (csrKeyName) store.put({...store.get(url), csrKey: csrKeyName});
+    ctx.onSubmit = () => {
+        const sentWith = csrKeyName;
+        return (result, stored) => {
+            if (stored && sentWith) store.put({...store.get(result.targetUrl), csrKey: sentWith});
+        };
     };
     return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
 }
@@ -736,11 +756,11 @@ function keyChangeForm(f, obj, ctx) {
     let seq = 0;
 
     /** Sign the two halves as they read now, and hand the composer its new payload. */
-    const sign = async () => {
+    const sign = async (problem = '') => {
         const mine = ++seq;
         const key = picker.value;
         let signed = null;
-        status.innerText = '';
+        status.innerText = problem;
         if (key !== '' && innerProtected.value !== '') {
             try {
                 signed = JSON.parse(await signText({
@@ -760,23 +780,25 @@ function keyChangeForm(f, obj, ctx) {
     const fill = async () => {
         const mine = ++seq;
         let parts = null;
+        let problem = '';
         if (picker.value !== '') {
             try {
                 parts = await account.keyChangeInner(picker.value);
             } catch (e) {
-                status.innerText = `${e.message || e}`;
+                problem = `${e.message || e}`;
             }
         }
         if (mine !== seq) return;
         innerProtected.value = parts ? JSON.stringify(parts.protected, null, 2) : '';
         innerPayload.value = parts ? JSON.stringify(parts.payload, null, 2) : '';
-        await sign();
+        await sign(problem);
     };
 
     const genBtn = button('Generate key', async () => {
         genBtn.disabled = true;
         try {
             await picker.resolve();
+            ctx.keysChanged();
         } catch (e) {
             status.innerText = `${e.message || e}`;
         } finally {
@@ -788,8 +810,8 @@ function keyChangeForm(f, obj, ctx) {
         fill();
     };
     picker.row.appendChild(genBtn);
-    innerProtected.addEventListener('input', sign);
-    innerPayload.addEventListener('input', sign);
+    innerProtected.addEventListener('input', () => sign());
+    innerPayload.addEventListener('input', () => sign());
 
     f.append(
         formRow('New account key', picker.select, picker.row, status),
@@ -797,8 +819,16 @@ function keyChangeForm(f, obj, ctx) {
         formRow('Inner payload', innerPayload));
 
     // The server has switched keys, so our record of the account must too.
-    ctx.onAccepted = () => {
-        if (innerKey !== '') rekeyAccount(env, account.url, innerKey);
+    ctx.onSubmit = () => {
+        const newKey = innerKey;
+        return (result) => {
+            if (!result.ok || newKey === '') return;
+            rekeyAccount(env, account.url, newKey);
+            if (!f.isConnected) return;
+            // The account as it is now, beside the exchange that changed it.
+            viewObject(account.url);
+            showLastExchange(result);
+        };
     };
     picker.onChange();
     return () => inner ?? {};
@@ -836,6 +866,11 @@ function revokeCertForm(f, obj, ctx) {
             ctx.setKey(signer.value === 'certificate' ? certKey : account.key);
             ctx.setKid(signer.value === 'certificate' ? '' : account.kid ?? '');
         });
+        // The other way round: a key chosen in the composer is one of these two, or neither.
+        ctx.onKeyChange = (name) => {
+            if (name === certKey) signer.value = 'certificate';
+            else if (name === account.key) signer.value = 'account';
+        };
         f.appendChild(formRow('Sign with', signer));
     }
 
@@ -975,6 +1010,7 @@ async function renderKeysPage() {
             hintText(`${what}, ${uses ? plural(uses, 'use') : 'unused'}`),
             deleteButton('✕', () => keyDeletePlan(name), () => deleteKey(name), {small: true, title: `Delete key ${name}`}))));
     }
+    if (selected !== KEYS_ID) return; // the user moved on while the keys were loading
     const list = rows.length ? el('ul', {className: 'linkList'}, ...rows) : hintText('No keys yet.');
 
     // Add key: generate one, or import a pasted one.
@@ -1012,7 +1048,9 @@ async function renderKeysPage() {
             } else {
                 name = await createKey(nameInput.value, typeSel.value);
             }
-            renderKeyPage(name);
+            // Unless the user has gone elsewhere meanwhile: then just let the tree show it.
+            if (form.isConnected) renderKeyPage(name);
+            else renderTree();
         } catch (e) {
             status.className = 'errorText';
             status.innerText = `${e.message || e}`;
@@ -1022,6 +1060,11 @@ async function renderKeysPage() {
 
     const form = el('form', {},
         formRow('Name', nameInput), div('btnRow', div('segmented', genBtn, impBtn)), typeRow, importRow, addBtn, status);
+    // Enter in the name box adds the key; it never submits the form to the server.
+    form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!addBtn.disabled) addBtn.click();
+    });
     poker().replaceChildren(el('h1', {}, 'Keys'), list, section('Add key', form));
 }
 
@@ -1038,9 +1081,10 @@ async function renderKeyPage(/** @type {string} */ name) {
         if (!pair) throw new Error('no such key');
         info = await describeKeyPair(env.subtle, pair);
     } catch (e) {
-        poker().replaceChildren(head, errorText(`Could not load this key: ${e.message || e}`));
+        if (selected === keyId(name)) poker().replaceChildren(head, errorText(`Could not load this key: ${e.message || e}`));
         return;
     }
+    if (selected !== keyId(name)) return; // the user moved on while the key was loading
 
     const uses = keyUsage(name);
     const usage = section('Used for', uses.length
@@ -1125,8 +1169,11 @@ function responseView(resp) {
     ];
 }
 
-/** The stored object's last HTTP exchange, if it has one, in the right-hand panel. */
-function showLastExchange(/** @type {StoredObject} */ stored) {
+/**
+ * An HTTP exchange in the right-hand panel: a stored object's last one, if it has one, or a reply's.
+ * @param {Pick<StoredObject, 'lastRequest' | 'lastResponse'>} stored
+ */
+function showLastExchange(stored) {
     const {lastRequest: req, lastResponse: resp} = stored;
     if (!req || !resp) {
         hidePoster();
@@ -1171,8 +1218,10 @@ function renderRequester(cfg) {
 
     // ---- centre pane: the form only edits the payload ----
     const form = el('form');
+    // Enter in one of the form's inputs must not submit it: that reloads the page.
+    form.addEventListener('submit', (e) => e.preventDefault());
     /** @type {FormCtx} */
-    const ctx = {setKey: () => {}, setKid: () => {}, onKeyChange: null, onStored: null, onAccepted: null};
+    const ctx = {setKey: () => {}, setKid: () => {}, keysChanged: () => {}, onKeyChange: null, onSubmit: null};
     const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
     if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
@@ -1290,9 +1339,14 @@ function renderRequester(cfg) {
     }
 
     // ---- DOM -> composer ----
+    // The form's URL replaces the composer's only when the form's changes, like its payload.
+    let formUrl = cfg.getUrl?.();
     const onFormEdit = () => {
         composer.setFormPayload(getPayload());
-        if (cfg.getUrl && composer.url !== cfg.getUrl()) composer.setUrl(cfg.getUrl());
+        if (cfg.getUrl && cfg.getUrl() !== formUrl) {
+            formUrl = cfg.getUrl();
+            composer.setUrl(formUrl);
+        }
     };
     // 'click' covers the Add / Remove row buttons, which fire no input event.
     for (const ev of ['input', 'change', 'click']) form.addEventListener(ev, onFormEdit);
@@ -1313,6 +1367,7 @@ function renderRequester(cfg) {
         composer.setKey(name);
     };
     ctx.setKid = (kid) => composer.setKid(kid);
+    ctx.keysChanged = () => refreshKeyOptions(composer.key);
     payloadArea.addEventListener('input', () => composer.setPayload(payloadArea.value));
     protectedArea.addEventListener('input', () => composer.setProtectedHeader(protectedArea.value));
     signedArea.addEventListener('input', () => composer.setSigned(signedArea.value));
@@ -1324,15 +1379,26 @@ function renderRequester(cfg) {
 
     async function doSubmit() {
         notice.hidden = true;
+        // What the form wants done with the outcome, settled now: by the time
+        // the reply is in, the form may read differently.
+        const afterwards = composer.sendsFormPayload ? ctx.onSubmit?.() : null;
         try {
             const {result, stored, badNonceRetry} = await composer.submit(
                 {name: cfg.getName ? cfg.getName() : request.name});
-            if (result.ok) ctx.onAccepted?.();
+            // The user may have gone to look at something else while the
+            // request was out. The reply is stored all the same, and the tree
+            // shows it, but it doesn't take them away from where they are.
+            const here = reqPane.isConnected;
+            afterwards?.(result, stored);
+            if (!here) {
+                renderTree();
+                return;
+            }
             if (stored) {
-                ctx.onStored?.(result.targetUrl);
                 viewObject(result.targetUrl); // shows the stored exchange in the right-hand panel
                 return;
             }
+            if (!reqPane.isConnected) return; // the form has taken it from here (keyChange)
             // Nothing was stored, so stay here with the response, ready to go again.
             renderTree();
             if (store.get(selected)?.type === 'nonces') renderNoncePage(selected);

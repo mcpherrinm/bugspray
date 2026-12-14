@@ -188,6 +188,21 @@ describe("edits cascade downstream, and the last edit wins", () => {
         expect(jws(c).payloadText).toBe(c.payload);
     });
 
+    test("knows whether what it will send is still what the form made", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ORDER, "finalize", {payload: {csr: "AAAA"}});
+        expect(c.sendsFormPayload).toBe(true);
+        await c.setPayload('{"csr":"BBBB"}');
+        expect(c.sendsFormPayload).toBe(false);
+        await c.setFormPayload({csr: "CCCC"});
+        expect(c.sendsFormPayload).toBe(true);
+        // The nonce, key and signature can change freely; the URL can't.
+        await c.setNonce("other");
+        expect(c.sendsFormPayload).toBe(true);
+        await c.setUrl("https://ca/elsewhere");
+        expect(c.sendsFormPayload).toBe(false);
+    });
+
     test("a slow signature can't overwrite the one for a newer edit", async () => {
         const env = await seededEnv();
         const c = await compose(env, ACCT, "newOrder");

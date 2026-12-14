@@ -727,7 +727,7 @@ export class AcmeOrder extends AcmeObject {
 
     methodNames() { return ['finalize']; }
 
-    methodEnabled(name) { return !!this.resource?.[name]; }
+    methodEnabled(name) { return typeof this.resource?.[name] === 'string'; }
 
     request(method) {
         if (method !== 'finalize') return super.request(method);
