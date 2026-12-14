@@ -3,9 +3,9 @@ import {buildBrowserEnv} from "./browserEnv.js";
 import {
     NoncePool, fromStored, formatIdentifier,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    buildProtected, signText, submitRequest, sendRequest, JOSE_HEADERS,
     deleteObjectTree, objectTree,
 } from "./acme.js";
+import {Composer} from "./composer.js";
 import {buildCsrDer} from "./csr.js";
 import {toPem} from "./encoding.js";
 import {
@@ -946,15 +946,6 @@ function showLastExchange(/** @type {StoredObject} */ stored) {
  */
 let autoNonce = true;
 
-/** @param {import("./storage.js").HttpResponseRecord} resp */
-function isBadNonce(resp) {
-    try {
-        return JSON.parse(resp.body).type === 'urn:ietf:params:acme:error:badNonce';
-    } catch {
-        return false;
-    }
-}
-
 /**
  * @typedef {Object} RequesterCfg
  * @property {string} title
@@ -970,11 +961,8 @@ function isBadNonce(resp) {
  * make goes through here, and the composer's Submit button is the only thing
  * that sends one.
  *
- * Edits cascade downstream and the last edit wins:
- *   centre form -> Payload
- *   URL / key / Key ID / nonce -> Protected Header
- *   Payload or Protected Header (generated or hand-edited) -> Signed JWS
- *   Signed JWS (hand-edited) -> sent as is
+ * What the fields mean and how an edit to one changes the others is the
+ * `Composer` in composer.js. This draws one and passes it the user's edits.
  *
  * @param {RequesterCfg} cfg
  */
@@ -988,18 +976,21 @@ function renderRequester(cfg) {
     const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
     if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
+    const composer = new Composer({
+        env, request, autoNonce,
+        payload: getPayload(),
+        url: cfg.getUrl ? cfg.getUrl() : request.url,
+        onChange: () => draw(),
+        onNonceFetched: renderTree,
+    });
+
     // ---- right pane: composer ----
     // Mode: signed JWS, or a plain unauthenticated request.
-    let authenticated = request.authenticated;
-    let plainMethod = request.authenticated ? 'GET' : request.method;
-    const authBtn = button('Authenticated', () => setMode(true));
-    const unauthBtn = button('Unauthenticated', () => setMode(false));
+    const authBtn = button('Authenticated', () => composer.setAuthenticated(true));
+    const unauthBtn = button('Unauthenticated', () => composer.setAuthenticated(false));
     const methodSelect = el('select', {title: 'HTTP method'}, option('GET'), option('HEAD'), option('POST'));
 
-    const urlInput = textInput('', cfg.getUrl ? cfg.getUrl() : request.url);
-    // A directory is its own directory; everything else already knows which it belongs to.
-    const dirUrl = () => request.type === 'directory' ? urlInput.value : request.directoryUrl;
-    const pool = () => new NoncePool(env, dirUrl());
+    const urlInput = textInput('');
 
     const keySelect = el('select');
     /** Offer every stored key; `chosen` wins if it exists, else nothing is chosen. */
@@ -1012,11 +1003,11 @@ function renderRequester(cfg) {
         }
         keySelect.value = chosen;
     };
-    refreshKeyOptions(request.key);
-    const kidInput = textInput('', request.kid ?? '', 'empty: embed the public JWK');
+    refreshKeyOptions(composer.key);
+    const kidInput = textInput('', '', 'empty: embed the public JWK');
     const keyRow = div('fieldRow', labeled('Signing key', keySelect), labeled('Key ID (account URL)', kidInput));
 
-    const autoBox = el('input', {type: 'checkbox', id: 'auto-nonce', checked: autoNonce});
+    const autoBox = el('input', {type: 'checkbox', id: 'auto-nonce'});
     const nonceInput = textInput('');
     nonceInput.setAttribute('list', 'nonce-options');
     const nonceOptions = el('datalist', {id: 'nonce-options'});
@@ -1026,7 +1017,7 @@ function renderRequester(cfg) {
             div('btnRow', autoBox, el('label', {htmlFor: 'auto-nonce', className: 'checkLabel'}, 'Automatic nonce'))),
         nonceInput, nonceOptions, nonceHint);
 
-    const notice = div('notice');
+    const notice = div('notice', 'The server rejected the nonce (badNonce). A fresh one is filled in: submit again.');
     notice.hidden = true;
 
     const payloadArea = el('textarea');
@@ -1049,246 +1040,110 @@ function renderRequester(cfg) {
     const activate = showPoster(cfg.title, reqPane, respPane);
     activate('req');
 
-    // ---- state ----
-    let busy = false;
-    let signError = '';
-    // Each async stage bumps its counter so a slow result can't overwrite a newer one.
-    let protectedSeq = 0;
-    let signSeq = 0;
+    // ---- composer -> DOM ----
+    /** What the nonce suggestions and the Response tab were last drawn from. */
+    let shownNonces = null;
+    let shownResult = null;
 
-    function updateSubmit() {
-        let why = '';
-        if (urlInput.value === '') {
-            why = 'Needs a URL.';
-        } else if (authenticated && signedArea.value === '') {
-            why = signError || (nonceInput.value === '' ? 'Needs a nonce to sign.' : 'Nothing signed yet.');
+    /** Leaves a field the user is typing in alone: it already reads what the composer holds. */
+    const setValue = (/** @type {HTMLInputElement | HTMLTextAreaElement} */ input, /** @type {string} */ value) => {
+        if (input.value !== value) input.value = value;
+    };
+
+    function draw() {
+        const auth = composer.authenticated;
+        authBtn.classList.toggle('active', auth);
+        unauthBtn.classList.toggle('active', !auth);
+        keyRow.hidden = nonceField.hidden = protectedField.hidden = signedField.hidden = !auth;
+        methodSelect.disabled = auth;
+        methodSelect.value = composer.method;
+        payloadField.hidden = !composer.hasPayload;
+
+        autoBox.checked = composer.autoNonce;
+        nonceInput.readOnly = composer.autoNonce;
+        nonceInput.placeholder = composer.autoNonce ? '' : 'pick from the pool or type one';
+        nonceHint.innerText = composer.nonceHint;
+        if (composer.nonces !== shownNonces) {
+            shownNonces = composer.nonces;
+            nonceOptions.replaceChildren(...shownNonces.map(({nonce, timestamp}) => {
+                const opt = option(nonce, '');
+                if (timestamp) opt.label = new Date(timestamp).toLocaleTimeString();
+                return opt;
+            }));
         }
-        submitBtn.disabled = busy || why !== '';
-        submitHint.innerText = why;
-    }
 
-    function applyMode() {
-        authBtn.classList.toggle('active', authenticated);
-        unauthBtn.classList.toggle('active', !authenticated);
-        keyRow.hidden = nonceField.hidden = protectedField.hidden = signedField.hidden = !authenticated;
-        methodSelect.disabled = authenticated;
-        methodSelect.value = authenticated ? 'POST' : plainMethod;
-        // GET and HEAD carry no body, so there is no payload to show.
-        payloadField.hidden = methodSelect.value !== 'POST';
-        updateSubmit();
-    }
+        setValue(urlInput, composer.url);
+        setValue(kidInput, composer.kid);
+        setValue(nonceInput, composer.nonce);
+        setValue(payloadArea, composer.payload);
+        setValue(protectedArea, composer.protectedHeader);
+        setValue(signedArea, composer.signed);
 
-    function setMode(/** @type {boolean} */ auth) {
-        authenticated = auth;
-        applyMode();
-        if (auth) pickNonce();
-    }
+        submitBtn.disabled = !composer.canSubmit;
+        submitHint.innerText = composer.blocker;
 
-    function applyNonceMode() {
-        nonceInput.readOnly = autoNonce;
-        nonceInput.placeholder = autoNonce ? '' : 'pick from the pool or type one';
-    }
-
-    function refreshNonceOptions() {
-        nonceOptions.replaceChildren(...pool().entries.map(({nonce, timestamp}) => {
-            const opt = option(nonce, '');
-            if (timestamp) opt.label = new Date(timestamp).toLocaleTimeString();
-            return opt;
-        }));
-    }
-
-    /** Centre form -> Payload. */
-    function syncPayloadFromForm() {
-        const payload = getPayload();
-        payloadArea.value = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
-    }
-
-    /** URL / key / Key ID / nonce -> Protected Header, then re-sign. */
-    async function regenProtected() {
-        if (!authenticated) {
-            updateSubmit();
-            return;
+        if (composer.lastResult !== shownResult) {
+            shownResult = composer.lastResult;
+            respPane.replaceChildren(
+                ...(shownResult.error ? [errorText(shownResult.error)] : []), ...responseView(shownResult.lastResponse));
         }
-        const seq = ++protectedSeq;
-        signError = '';
-        if (keySelect.value === '') {
-            protectedArea.value = '';
-            signError = 'Needs a signing key.';
-        } else if (nonceInput.value === '') {
-            protectedArea.value = '';
-        } else {
-            try {
-                const prot = await buildProtected({
-                    env, url: urlInput.value, key: keySelect.value,
-                    kid: kidInput.value === '' ? null : kidInput.value,
-                    nonce: nonceInput.value,
-                });
-                if (seq !== protectedSeq) return;
-                protectedArea.value = JSON.stringify(prot, null, 2);
-            } catch (e) {
-                if (seq !== protectedSeq) return;
-                protectedArea.value = '';
-                signError = `Could not build the protected header: ${e.message || e}`;
-            }
-        }
-        await resign();
     }
 
-    /** Payload + Protected Header, exactly as they read now -> Signed JWS. */
-    async function resign() {
-        if (!authenticated) {
-            updateSubmit();
-            return;
-        }
-        const seq = ++signSeq;
-        if (protectedArea.value === '' || keySelect.value === '') {
-            signedArea.value = '';
-            updateSubmit();
-            return;
-        }
-        try {
-            const signedBody = await signText({
-                env, key: keySelect.value,
-                protectedText: protectedArea.value, payloadText: payloadArea.value,
-            });
-            if (seq !== signSeq) return;
-            signedArea.value = signedBody;
-            signError = '';
-        } catch (e) {
-            if (seq !== signSeq) return;
-            signedArea.value = '';
-            signError = `Could not sign: ${e.message || e}`;
-        }
-        updateSubmit();
-    }
-
-    /**
-     * Automatic nonce: use the newest in the pool, fetching one with newNonce
-     * first if the pool is empty. The nonce stays in the pool until the
-     * request is submitted. Manual: leave whatever the user picked or typed.
-     */
-    async function pickNonce() {
-        if (!authenticated) return;
-        nonceHint.innerText = '';
-        if (autoNonce) {
-            const directory = store.get(dirUrl());
-            if (pool().entries.length === 0 && directory?.resource?.newNonce) {
-                nonceHint.innerText = 'Pool is empty, fetching a nonce…';
-                try {
-                    await sendRequest(env, new AcmeDirectory(directory, env).request('newNonce'));
-                    nonceHint.innerText = '';
-                } catch (e) {
-                    nonceHint.innerText = `Could not fetch a nonce: ${e.message || e}`;
-                }
-                renderTree();
-            }
-            nonceInput.value = pool().entries.at(-1)?.nonce ?? '';
-            if (nonceInput.value === '' && nonceHint.innerText === '') {
-                nonceHint.innerText = 'No nonce available for this directory.';
-            }
-        }
-        refreshNonceOptions();
-        await regenProtected();
-    }
-
-    // ---- wiring ----
+    // ---- DOM -> composer ----
     const onFormEdit = () => {
-        syncPayloadFromForm();
-        if (cfg.getUrl && urlInput.value !== cfg.getUrl()) {
-            urlInput.value = cfg.getUrl();
-            regenProtected();
-        } else {
-            resign();
-        }
+        composer.setFormPayload(getPayload());
+        if (cfg.getUrl && composer.url !== cfg.getUrl()) composer.setUrl(cfg.getUrl());
     };
     // 'click' covers the Add / Remove row buttons, which fire no input event.
     for (const ev of ['input', 'change', 'click']) form.addEventListener(ev, onFormEdit);
 
-    urlInput.addEventListener('input', regenProtected);
-    kidInput.addEventListener('input', regenProtected);
-    nonceInput.addEventListener('input', regenProtected);
-    nonceInput.addEventListener('focus', refreshNonceOptions);
+    urlInput.addEventListener('input', () => composer.setUrl(urlInput.value));
+    kidInput.addEventListener('input', () => composer.setKid(kidInput.value));
+    nonceInput.addEventListener('input', () => composer.setNonce(nonceInput.value));
+    nonceInput.addEventListener('focus', () => {
+        composer.refreshNonces();
+        draw();
+    });
     keySelect.addEventListener('change', () => {
         ctx.onKeyChange?.(keySelect.value);
-        regenProtected();
+        composer.setKey(keySelect.value);
     });
     ctx.setKey = (name) => {
         refreshKeyOptions(name);
-        regenProtected();
+        composer.setKey(name);
     };
-    payloadArea.addEventListener('input', resign);
-    protectedArea.addEventListener('input', resign);
-    signedArea.addEventListener('input', updateSubmit);
+    payloadArea.addEventListener('input', () => composer.setPayload(payloadArea.value));
+    protectedArea.addEventListener('input', () => composer.setProtectedHeader(protectedArea.value));
+    signedArea.addEventListener('input', () => composer.setSigned(signedArea.value));
     autoBox.addEventListener('change', () => {
         autoNonce = autoBox.checked;
-        applyNonceMode();
-        if (autoNonce) pickNonce();
+        composer.setAutoNonce(autoNonce);
     });
-    methodSelect.addEventListener('change', () => {
-        plainMethod = methodSelect.value;
-        applyMode();
-    });
+    methodSelect.addEventListener('change', () => composer.setPlainMethod(methodSelect.value));
 
     async function doSubmit() {
-        busy = true;
-        updateSubmit();
         notice.hidden = true;
-        const auth = authenticated;
-        const method = methodSelect.value;
-        /** @type {Record<string, string>} */
-        let headers = {};
-        if (auth) headers = JOSE_HEADERS;
-        else if (method === 'POST') headers = {'Content-Type': 'application/json'};
         try {
-            // The nonce is spent once sent, whatever the server makes of the request.
-            if (auth) pool().delete(nonceInput.value);
-            const result = await submitRequest({
-                env,
-                url: urlInput.value,
-                method,
-                headers,
-                body: auth ? signedArea.value : payloadArea.value,
-                type: request.type,
-                parent: request.parent,
-                name: cfg.getName ? cfg.getName() : request.name,
-                key: keySelect.value || undefined,
-                directoryUrl: dirUrl(),
-            });
-
-            if (result.ok && request.type) {
+            const {result, stored, badNonceRetry} = await composer.submit(
+                {name: cfg.getName ? cfg.getName() : request.name});
+            if (stored) {
                 ctx.onStored?.(result.targetUrl);
                 viewObject(result.targetUrl); // shows the stored exchange in the right-hand panel
                 return;
             }
-
             // Nothing was stored, so stay here with the response, ready to go again.
             renderTree();
             if (store.get(selected)?.type === 'nonces') renderNoncePage(selected);
-            respPane.replaceChildren(
-                ...(result.error ? [errorText(result.error)] : []), ...responseView(result.lastResponse));
-            await pickNonce();
-            if (!result.ok && auth && autoNonce && nonceInput.value !== '' && isBadNonce(result.lastResponse)) {
-                notice.innerText = 'The server rejected the nonce (badNonce). A fresh one is filled in: submit again.';
-                notice.hidden = false;
-                activate('req');
-            } else {
-                activate('resp');
-            }
+            notice.hidden = !badNonceRetry;
+            activate(badNonceRetry ? 'req' : 'resp');
         } catch (e) {
             renderTree();
             respPane.replaceChildren(errorText(`Request failed: ${e.message || e}`));
             activate('resp');
-        } finally {
-            busy = false;
-            updateSubmit();
         }
     }
 
-    // Kick off: the payload is there immediately; signing follows once a nonce is.
-    syncPayloadFromForm();
-    applyNonceMode();
-    applyMode();
-    pickNonce();
+    composer.start();
 }
 
 // ---------------------------------------------------------------------------
