@@ -333,6 +333,14 @@ describe("submit", () => {
         expect(c).toMatchObject({busy: false, lastResult: null});
     });
 
+    test("a reply with no Location replaces the object the request was about", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ORDER, "finalize");
+        stubFetch(env, {body: '{"status":"processing"}'});
+        expect(await c.submit()).toMatchObject({stored: true, result: {targetUrl: ORDER}});
+        expect(env.objectStore.get(ORDER).resource.status).toBe("processing");
+    });
+
     test("a hand-edited signed JWS is what goes out", async () => {
         const env = await seededEnv();
         const c = await compose(env, ACCT, "newOrder");

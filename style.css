@@ -395,10 +395,12 @@ form {
 /* Icons for types */
 .directoryNav > .label::before { content: "📁 "; }
 .accountNav > .label::before { content: "👤 "; }
+.ordersNav > .label::before { content: "🗂️ "; }
 .orderNav > .label::before { content: "📋 "; }
 .authorizationNav > .label::before { content: "🔐 "; }
 .challengeNav > .label::before { content: "🎲 "; }
 .certificateNav > .label::before { content: "📜 "; }
+.renewalInfoNav > .label::before { content: "⏳ "; }
 .noncesNav > .label::before { content: "📦 "; }
 .keysNav > .label::before { content: "🗝️ "; }
 .keyNav > .label::before { content: "🔑 "; }

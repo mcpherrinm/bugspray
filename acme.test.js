@@ -1,10 +1,19 @@
 import {test, expect, describe} from "bun:test";
+import {createHmac} from "node:crypto";
 import {
     NoncePool, AcmeOrder, AcmeCertificate, AcmeChallenge, parseLinkHeaders,
-    signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor,
+    signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor, rekeyAccount,
 } from "./acme.js";
-import {jwkThumbprint} from "./keys.js";
-import {DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url} from "./testEnv.js";
+import {jwkThumbprint, generateKeyPair, publicJwk} from "./keys.js";
+import {
+    DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url, PEBBLE_LEAF,
+} from "./testEnv.js";
+
+/** `sendRequest` with a nonce put in the pool for it. */
+function sendRequestWithNonce(env, request, payload) {
+    new NoncePool(env, DIR).add("n");
+    return sendRequest(env, request, payload);
+}
 
 describe("NoncePool", () => {
     test("hands out the newest nonce first, and each only once", () => {
@@ -88,6 +97,7 @@ describe("requests", () => {
     });
 
     test("finalize posts to the order's finalize URL and replaces the order", async () => {
+        expect(load(await seededEnv(), ORDER).request("finalize").storeAt).toBe(ORDER);
         const env = await seededEnv();
         expect(load(env, ORDER).request("finalize")).toMatchObject(
             {url: `${ORDER}/finalize`, kid: ACCT, type: "order", parent: ACCT});
@@ -97,6 +107,61 @@ describe("requests", () => {
         const env = await seededEnv();
         expect(load(env, CHALL).request("respond")).toMatchObject(
             {url: CHALL, payload: {}, kid: ACCT, type: "challenge", parent: AUTHZ});
+    });
+
+    test("an account updates its contacts and deactivates with a POST to itself", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ACCT), resource: {status: "valid", contact: ["mailto:a@example.com"]}});
+        const account = load(env, ACCT);
+        expect(account.methodEnabled("update")).toBe(true);
+        expect(account.request("update")).toMatchObject({
+            url: ACCT, type: "account", parent: DIR, kid: ACCT, key: "k1", payload: {contact: ["mailto:a@example.com"]},
+        });
+        expect(account.request("deactivate")).toMatchObject({url: ACCT, type: "account", payload: {status: "deactivated"}});
+    });
+
+    test("an authorization deactivates with a POST to itself", async () => {
+        const env = await seededEnv();
+        expect(load(env, AUTHZ).request("deactivate")).toMatchObject({
+            url: AUTHZ, type: "authorization", parent: ORDER, kid: ACCT, payload: {status: "deactivated"},
+        });
+    });
+
+    test("a certificate is revoked at the directory's revokeCert URL, as its account, by its leaf", async () => {
+        const env = await seededEnv();
+        const leaf = "-----BEGIN CERTIFICATE-----\nMIIB+/8=\n-----END CERTIFICATE-----";
+        const issuer = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----";
+        const put = (resource) => env.objectStore.put(
+            {url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER, key: "k1", resource});
+        put({pem: `${leaf}\n${issuer}\n`, chain: [leaf, issuer]});
+
+        // Not offered until the directory says where.
+        expect(load(env, "https://ca/cert/1").methodEnabled("revokeCert")).toBe(false);
+        expect(() => load(env, "https://ca/cert/1").request("revokeCert")).toThrow("does not advertise");
+
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, revokeCert: "https://ca/revoke"}});
+        const cert = load(env, "https://ca/cert/1");
+        expect(cert.methodEnabled("revokeCert")).toBe(true);
+        expect(cert.request("revokeCert")).toMatchObject({
+            url: "https://ca/revoke", authenticated: true, type: null, kid: ACCT, key: "k1",
+            payload: {certificate: "MIIB-_8"}, directoryUrl: DIR,
+        });
+
+        // Nor on a certificate that hasn't been fetched.
+        put(null);
+        expect(load(env, "https://ca/cert/1").methodEnabled("revokeCert")).toBe(false);
+    });
+
+    test("a certificate knows the key it is for, from the order that was finalized", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER, resource: null});
+        env.objectStore.put({url: "https://ca/cert/1/alt", type: "certificate", name: "", parent: "https://ca/cert/1", resource: null});
+        const cert = (url) => /** @type {AcmeCertificate} */ (load(env, url));
+        expect(cert("https://ca/cert/1").certificateKey).toBe("");
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "cert1"});
+        expect(cert("https://ca/cert/1").certificateKey).toBe("cert1");
+        expect(cert("https://ca/cert/1/alt").certificateKey).toBe("cert1");
     });
 
     test("methods the directory doesn't advertise are disabled and can't be requested", async () => {
@@ -217,12 +282,161 @@ describe("submitRequest", () => {
             {type: "certificate", parent: "https://ca/cert/1", resource: null});
     });
 
+    test("a reply with no Location is stored where the request says, not at the URL it was sent to", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {body: '{"status":"processing"}'});
+        const result = await sendRequestWithNonce(env, load(env, ORDER).request("finalize"), {csr: "AAAA"});
+        expect(result.targetUrl).toBe(ORDER);
+        expect(env.objectStore.get(ORDER).resource.status).toBe("processing");
+        expect(env.objectStore.get(`${ORDER}/finalize`)).toBeUndefined();
+    });
+
     test("the key that signed an order's CSR is remembered across reloads", async () => {
         const env = await seededEnv();
         env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "cert1"});
         stubFetch(env, {body: '{"status":"processing"}'});
         await submitRequest({env, url: ORDER, method: "POST", body: "{}", type: "order", parent: ACCT, directoryUrl: DIR});
         expect(env.objectStore.get(ORDER)).toMatchObject({resource: {status: "processing"}, csrKey: "cert1"});
+    });
+});
+
+describe("an account's orders list", () => {
+    const LIST = "https://ca/acct/1/orders";
+    async function envWithList() {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ACCT), resource: {status: "valid", orders: LIST}});
+        return env;
+    }
+    const reloadList = (env, url = LIST, parent = ACCT) => submitRequest(
+        {env, url, method: "POST", body: "{}", type: "orders", parent, key: "k1", directoryUrl: DIR});
+
+    test("is a child of the account when the account names one", async () => {
+        expect(load(await seededEnv(), ACCT).children()).toEqual([]);
+        expect(load(await envWithList(), ACCT).children()).toEqual([{url: LIST, label: "orders", type: "orders"}]);
+    });
+
+    test("reloading the account files the list under it, to be fetched as the account", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: JSON.stringify({status: "valid", orders: LIST})});
+        await submitRequest({env, url: ACCT, method: "POST", body: "{}", type: "account", parent: DIR, key: "k1", directoryUrl: DIR});
+        expect(env.objectStore.get(LIST)).toMatchObject({type: "orders", parent: ACCT, key: "k1", resource: null});
+        expect(load(env, LIST).request("reload")).toMatchObject(
+            {url: LIST, authenticated: true, payload: "", kid: ACCT, key: "k1", type: "orders", parent: ACCT});
+    });
+
+    test("orders it names that we haven't seen are filed under the account; ones we have are left alone", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: JSON.stringify({orders: [ORDER, "https://ca/order/2"]})});
+        await reloadList(env);
+        expect(load(env, LIST).displayFields()).toEqual([["orders", "2"]]);
+        expect(env.objectStore.get("https://ca/order/2")).toMatchObject({type: "order", parent: ACCT, key: "k1", resource: null});
+        expect(env.objectStore.get(ORDER)).toMatchObject({parent: ACCT, resource: {status: "pending"}});
+        expect(load(env, "https://ca/order/2").accountUrl).toBe(ACCT);
+    });
+
+    test("a further page is filed under the page that links to it", async () => {
+        const env = await envWithList();
+        const next = `${LIST}?cursor=2`;
+        stubFetch(env, {body: '{"orders":[]}', headers: {Link: `<${DIR}>;rel="index", <${next}>;rel="next"`}});
+        await reloadList(env);
+        expect(env.objectStore.get(next)).toMatchObject({type: "orders", parent: LIST, resource: null});
+
+        stubFetch(env, {body: '{"orders":["https://ca/order/3"]}'});
+        await reloadList(env, next, LIST);
+        expect(env.objectStore.get("https://ca/order/3")).toMatchObject({type: "order", parent: ACCT});
+    });
+
+    test("a list that isn't a list of URLs names no orders", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: '{"orders":[{"not":"a url"}, 7]}'});
+        expect((await reloadList(env)).ok).toBe(true);
+        expect(load(env, LIST).children()).toEqual([]);
+    });
+});
+
+describe("external account binding", () => {
+    const MAC_KEY = "zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W";
+    const directory = (env) => /** @type {import("./acme.js").AcmeDirectory} */ (load(env, DIR));
+
+    test("is a JWS over the account's public key, MACed with the CA's key, for the newAccount URL", async () => {
+        const env = await seededEnv();
+        const eab = await directory(env).externalAccountBinding("k1", "kid-1", MAC_KEY);
+        expect(JSON.parse(unb64url(eab.protected))).toEqual({alg: "HS256", kid: "kid-1", url: "https://ca/new-acct"});
+        expect(JSON.parse(unb64url(eab.payload))).toEqual(
+            await publicJwk(env.subtle, (await env.keyStore.get("k1")).publicKey));
+        // Checked against another implementation of HMAC-SHA256.
+        const mac = createHmac("sha256", Buffer.from(MAC_KEY, "base64url")).update(`${eab.protected}.${eab.payload}`);
+        expect(eab.signature).toBe(mac.digest("base64url"));
+    });
+
+    test("takes the MAC key padded or in the standard alphabet too", async () => {
+        const env = await seededEnv();
+        const key = Buffer.from("/+/+key bytes that need both alphabets?>");
+        const plain = await directory(env).externalAccountBinding("k1", "kid", key.toString("base64url"));
+        expect(await directory(env).externalAccountBinding("k1", "kid", key.toString("base64"))).toEqual(plain);
+        expect(key.toString("base64")).toMatch(/[+/]/);
+    });
+
+    test("says what is wrong with a MAC key or an account key it can't use", async () => {
+        const env = await seededEnv();
+        await expect(directory(env).externalAccountBinding("k1", "kid", "not base64!")).rejects.toThrow("not valid base64url");
+        await expect(directory(env).externalAccountBinding("k1", "kid", "")).rejects.toThrow("MAC key is empty");
+        await expect(directory(env).externalAccountBinding("nope", "kid", MAC_KEY)).rejects.toThrow("no key named nope");
+    });
+});
+
+describe("changing an account's key", () => {
+    async function envWithNewKey() {
+        const env = await seededEnv();
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, keyChange: "https://ca/key-change"}});
+        await env.keyStore.put("k2", await generateKeyPair(env.subtle, "ec-p384"));
+        return env;
+    }
+    const account = (env) => /** @type {import("./acme.js").AcmeAccount} */ (load(env, ACCT));
+    const jwkOf = async (env, name) => publicJwk(env.subtle, (await env.keyStore.get(name)).publicKey);
+
+    test("the inner JWS names the new key and the keyChange URL, and its payload the account and its current key", async () => {
+        const env = await envWithNewKey();
+        expect(await account(env).keyChangeInner("k2")).toEqual({
+            protected: {alg: "ES384", jwk: await jwkOf(env, "k2"), url: "https://ca/key-change"},
+            payload: {account: ACCT, oldKey: await jwkOf(env, "k1")},
+        });
+    });
+
+    test("the payload is that inner JWS, signed by the new key; the request is signed by the current one", async () => {
+        const env = await envWithNewKey();
+        const payload = /** @type {any} */ (await account(env).keyChangePayload("k2"));
+        expect(JSON.parse(unb64url(payload.protected))).toEqual((await account(env).keyChangeInner("k2")).protected);
+        expect(JSON.parse(unb64url(payload.payload))).toMatchObject({account: ACCT});
+        const {publicKey} = await env.keyStore.get("k2");
+        const verified = await env.subtle.verify(
+            {name: "ECDSA", hash: "SHA-384"}, publicKey,
+            Buffer.from(payload.signature, "base64url"),
+            new TextEncoder().encode(`${payload.protected}.${payload.payload}`));
+        expect(verified).toBe(true);
+
+        expect(account(env).request("keyChange")).toMatchObject(
+            {url: "https://ca/key-change", key: "k1", kid: ACCT, type: null});
+    });
+
+    test("needs both keys, and a directory that offers keyChange", async () => {
+        const env = await envWithNewKey();
+        await expect(account(env).keyChangeInner("nope")).rejects.toThrow("no key named nope");
+        env.keyStore.delete("k1");
+        await expect(account(env).keyChangeInner("k2")).rejects.toThrow("no key named k1");
+        await expect(account(await seededEnv()).keyChangeInner("k1")).rejects.toThrow("does not advertise keyChange");
+    });
+
+    test("once accepted, the account and everything under it sign with the new key; nothing else changes", async () => {
+        const env = await envWithNewKey();
+        env.objectStore.put({url: "https://ca/acct/2", type: "account", name: "", parent: DIR, key: "k1", resource: {}});
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "k1"});
+        rekeyAccount(env, ACCT, "k2");
+        for (const url of [ACCT, ORDER, AUTHZ, CHALL]) expect(env.objectStore.get(url).key).toBe("k2");
+        expect(env.objectStore.get("https://ca/acct/2").key).toBe("k1");
+        expect(env.objectStore.get(ORDER).csrKey).toBe("k1");
+        expect(load(env, CHALL).request("reload")).toMatchObject({key: "k2", kid: ACCT});
     });
 });
 
@@ -359,6 +573,12 @@ describe("AcmeOrder.normalizeCsr", () => {
         expect(AcmeOrder.normalizeCsr("  abc-_123  ")).toBe("abc-_123");
     });
 
+    test("only the first block of a pasted chain is used", () => {
+        const chain = "-----BEGIN CERTIFICATE-----\nAAA+\n-----END CERTIFICATE-----\n"
+            + "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+        expect(AcmeOrder.normalizeCsr(chain)).toBe("AAA-");
+    });
+
     test("PEM becomes unpadded base64url", () => {
         const pem = "-----BEGIN CERTIFICATE REQUEST-----\nAB+/CD\nEF==\n-----END CERTIFICATE REQUEST-----";
         expect(AcmeOrder.normalizeCsr(pem)).toBe("AB-_CDEF");
@@ -368,6 +588,75 @@ describe("AcmeOrder.normalizeCsr", () => {
 describe("certificates", () => {
     test("a body with no certificates in it is an empty chain", () => {
         expect(AcmeCertificate.ingest("garbage").chain).toEqual([]);
+    });
+
+    const CERT = "https://ca/cert/1";
+    const ARI = "https://ca/renewal-info";
+    const CERT_ID = "1qKHVfFjdJvRYbTF_9CVV2KHroQ.a8wq7EtmdYI";
+
+    /** A seeded Env whose order has a real certificate, and whose directory may offer renewal information. */
+    async function envWithCertificate({renewalInfo = ARI, leaf = PEBBLE_LEAF} = {}) {
+        const env = await seededEnv();
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, renewalInfo}});
+        env.objectStore.put({
+            url: CERT, type: "certificate", name: "", parent: ORDER, key: "k1", resource: AcmeCertificate.ingest(leaf),
+        });
+        return env;
+    }
+    const cert = (env) => /** @type {AcmeCertificate} */ (load(env, CERT));
+
+    test("a certificate shows what its leaf is for", async () => {
+        const fields = Object.fromEntries(cert(await envWithCertificate()).displayFields());
+        expect(fields).toMatchObject({
+            names: "dns:fixture.example.test, dns:*.fixture.example.test",
+            issuer: "CN=Pebble Intermediate CA 61a2dc",
+            serial: "6bcc2aec4b667582",
+            notBefore: "2026-12-14T02:19:13Z",
+            notAfter: "2026-12-20T02:19:12Z",
+            "chain length": "1",
+        });
+    });
+
+    test("its renewal information is a child, at the directory's renewalInfo URL plus its ARI identifier", async () => {
+        const env = await envWithCertificate();
+        expect(cert(env).ariCertId).toBe(CERT_ID);
+        expect(cert(env).children()).toEqual([{url: `${ARI}/${CERT_ID}`, label: "renewalInfo", type: "renewalInfo"}]);
+        // A trailing slash on the directory's URL doesn't double up.
+        expect(cert(await envWithCertificate({renewalInfo: `${ARI}/`})).renewalInfoUrl).toBe(`${ARI}/${CERT_ID}`);
+        // No renewalInfo in the directory, no child.
+        expect(cert(await envWithCertificate({renewalInfo: null})).children()).toEqual([]);
+    });
+
+    test("a certificate that can't be read is still shown, with nothing claimed about it", async () => {
+        const garbage = "-----BEGIN CERTIFICATE-----\nMIIA\n-----END CERTIFICATE-----";
+        const c = cert(await envWithCertificate({leaf: garbage}));
+        expect(c.leaf).toBeNull();
+        expect(c.ariCertId).toBeNull();
+        expect(c.displayFields()).toEqual([["chain length", "1"]]);
+        expect(c.children()).toEqual([]);
+    });
+
+    test("fetching a certificate files its renewal information under it, to be fetched with a plain GET", async () => {
+        const env = await envWithCertificate();
+        stubFetch(env, {body: PEBBLE_LEAF});
+        await submitRequest({env, url: CERT, method: "POST", body: "{}", type: "certificate", parent: ORDER, key: "k1", directoryUrl: DIR});
+        const url = `${ARI}/${CERT_ID}`;
+        expect(env.objectStore.get(url)).toMatchObject({type: "renewalInfo", parent: CERT, resource: null});
+        expect(load(env, url).request("reload")).toMatchObject({
+            url, authenticated: false, method: "GET", payload: "", type: "renewalInfo", parent: CERT, directoryUrl: DIR,
+        });
+
+        const calls = stubFetch(env, {
+            body: '{"suggestedWindow":{"start":"2026-12-17T00:00:00Z","end":"2026-12-18T00:00:00Z"},"explanationURL":"https://ca/why"}',
+            headers: {"Retry-After": "21600"},
+        });
+        expect((await sendRequest(env, load(env, url).request("reload"))).ok).toBe(true);
+        expect(calls[0].init).toMatchObject({method: "GET", headers: {}});
+        expect(load(env, url).displayFields()).toEqual([
+            ["window start", "2026-12-17T00:00:00Z"], ["window end", "2026-12-18T00:00:00Z"],
+            ["explanationURL", "https://ca/why"], ["retry after", "21600"],
+        ]);
     });
 
     test("Link headers: several per header, quoted or bare parameters, any header-name case", () => {

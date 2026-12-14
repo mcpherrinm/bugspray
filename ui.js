@@ -3,11 +3,11 @@ import {buildBrowserEnv} from "./browserEnv.js";
 import {
     NoncePool, fromStored, formatIdentifier,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    deleteObjectTree, objectTree,
+    deleteObjectTree, objectTree, signText, rekeyAccount,
 } from "./acme.js";
 import {Composer} from "./composer.js";
 import {buildCsrDer} from "./csr.js";
-import {toPem} from "./encoding.js";
+import {toPem, pemToB64url} from "./encoding.js";
 import {
     supportedKeyTypes, generateKeyPair, importKeyPair, describeKeyPair, keyTypeOf, DEFAULT_KEY_TYPE,
 } from "./keys.js";
@@ -64,7 +64,7 @@ let selected = null;
 function renderTree() {
     /** @type {import("./nav.js").TreeNode[]} */
     const nodes = Array.from(store.list(), ([url, o]) => ({
-        id: url, parent: o.parent, label: o.name || shortLabel(url), title: url,
+        id: url, parent: o.parent, label: o.name || TYPE_LABELS[o.type] || shortLabel(url), title: url,
         cls: `${o.type}Nav`, open: () => viewObject(url),
     }));
     // Keys live in the KeyStore and belong to no directory, so they get their own root.
@@ -80,6 +80,9 @@ function select(id) {
     selected = id;
     renderTree();
 }
+
+/** What to call the types whose URL says nothing useful: there is only one of each under its parent. */
+const TYPE_LABELS = {orders: 'Orders', renewalInfo: 'Renewal info'};
 
 /**
  * Unnamed objects are identified by URL; the last path segment is enough to
@@ -347,7 +350,7 @@ async function viewObject(/** @type {string} */ url) {
     }
 
     const obj = fromStored(stored, env);
-    const type = obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
+    const type = TYPE_LABELS[obj.type] || obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
     const head = pageHead(
         div('objHeader', el('h1', {}, obj.name ? `${obj.name} ${type}` : type), objUrl(url)),
         deleteButton('Delete', () => objectDeletePlan(url), () => deleteObjectAndLeave(url),
@@ -465,8 +468,11 @@ function renderNoncePage(url) {
  * What a centre-pane form can do to the composer beside it.
  * @typedef {Object} FormCtx
  * @property {(name: string) => void} setKey - choose the signing key (e.g. one the form just generated)
+ * @property {(kid: string) => void} setKid - set the Key ID; '' embeds the signing key's public JWK
  * @property {((name: string) => void) | null} onKeyChange - set by a form that mirrors the signing key
  * @property {((url: string) => void) | null} onStored - set by a form with something to record on the stored reply
+ * @property {(() => void) | null} onAccepted - set by a form with something to do once the server accepts the
+ *   request, whether or not its reply is stored
  */
 
 /**
@@ -479,6 +485,8 @@ const FORMS = {
     newAccount: newAccountForm,
     newOrder: newOrderForm,
     finalize: finalizeForm,
+    revokeCert: revokeCertForm,
+    keyChange: keyChangeForm,
 };
 
 /**
@@ -531,7 +539,8 @@ function termsOfService(value) {
 
 /** New Account. RFC 8555 §7.3. @type {FormBuilder} */
 function newAccountForm(f, obj, ctx) {
-    const meta = obj.directory?.resource?.meta || {};
+    const directory = obj.directory;
+    const meta = directory?.resource?.meta || {};
 
     // The account key mirrors the composer's "Signing key"; the two are kept in step.
     const picker = keyPicker('account-key', 'key');
@@ -547,7 +556,37 @@ function newAccountForm(f, obj, ctx) {
             genBtn.disabled = false;
         }
     });
-    picker.onChange = () => { genBtn.hidden = picker.value !== ''; };
+    // External account binding: the account key, MACed with a key the CA handed out.
+    const eabKid = textInput('eab-kid');
+    const eabMacKey = textInput('eab-mac-key');
+    eabKid.className = eabMacKey.className = 'mono';
+    const eabStatus = hintText('');
+    /** The binding for the fields and account key as they are now, if they make one. */
+    let binding;
+    let bindingSeq = 0;
+    const bind = async () => {
+        const seq = ++bindingSeq;
+        let made;
+        let problem = '';
+        if (eabKid.value !== '' && eabMacKey.value !== '' && picker.value !== '') {
+            try {
+                made = await directory.externalAccountBinding(picker.value, eabKid.value, eabMacKey.value);
+            } catch (e) {
+                problem = `${e.message || e}`;
+            }
+        }
+        if (seq !== bindingSeq) return;
+        binding = made;
+        eabStatus.innerText = problem;
+        f.dispatchEvent(new Event('change'));
+    };
+    eabKid.addEventListener('input', bind);
+    eabMacKey.addEventListener('input', bind);
+
+    picker.onChange = () => {
+        genBtn.hidden = picker.value !== '';
+        bind();
+    };
     picker.select.addEventListener('change', () => ctx.setKey(picker.value));
     ctx.onKeyChange = picker.choose;
     picker.row.appendChild(genBtn);
@@ -559,16 +598,38 @@ function newAccountForm(f, obj, ctx) {
     const tos = checkbox('tosAgreed', 'Agree to Terms of Service', termsOfService(meta.termsOfService));
     const existing = checkbox('onlyReturnExisting', 'Only return existing', 'Look up the account for this key');
 
-    f.append(formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row);
-    if (meta.externalAccountRequired) {
-        f.appendChild(el('p', {className: 'warnText'}, 'External Account Binding is required, but not implemented.'));
-    }
+    const optional = meta.externalAccountRequired ? '' : ' (optional)';
+    f.append(
+        formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row,
+        formRow(`External account key ID${optional}`, eabKid),
+        formRow(`External account MAC key, base64url${optional}`, eabMacKey, eabMacKey, eabStatus));
 
     return () => ({
         termsOfServiceAgreed: tos.box.checked,
         contact: contact.values(),
         onlyReturnExisting: existing.box.checked ? true : undefined,
+        externalAccountBinding: binding,
     });
+}
+
+/**
+ * The certificates stored under an account that a new order could replace:
+ * each one's ARI identifier, and a label to pick it by.
+ * @param {string} accountUrl
+ * @returns {Array<{id: string, label: string}>}
+ */
+function replaceableCertificates(accountUrl) {
+    /** @type {Map<string, string>} */
+    const byId = new Map();
+    for (const {object} of objectTree(env, accountUrl)) {
+        if (object.type !== 'certificate' || !object.resource) continue;
+        const cert = /** @type {AcmeCertificate} */ (fromStored(object, env));
+        const id = cert.ariCertId;
+        if (!id || byId.has(id)) continue;
+        const leaf = cert.leaf;
+        byId.set(id, `${leaf.names.map((n) => n.value).join(', ') || leaf.subject} (serial ${leaf.serialHex})`);
+    }
+    return Array.from(byId, ([id, label]) => ({id, label}));
 }
 
 /** New Order. RFC 8555 §7.4. @type {FormBuilder} */
@@ -582,6 +643,12 @@ function newOrderForm(f, obj) {
         const value = textInput('', '', 'example.com');
         return {elt: div('multi-fields', type, value), getValue: () => ({type: type.value, value: value.value})};
     });
+    // RFC 9773 §5: an order can say which certificate it renews, by that certificate's ARI identifier.
+    const replaceable = obj.directory?.resource?.renewalInfo ? replaceableCertificates(obj.accountUrl) : [];
+    const replaces = el('select', {id: 'replaces'},
+        option('', 'None'), ...replaceable.map(({id, label}) => option(id, label)));
+    if (replaceable.length > 0) f.appendChild(formRow('Replaces (optional)', replaces));
+
     const notBefore = el('input', {type: 'datetime-local', id: 'notBefore'});
     const notAfter = el('input', {type: 'datetime-local', id: 'notAfter'});
     f.append(identifiers.elt, formRow('Not Before (optional)', notBefore), formRow('Not After (optional)', notAfter));
@@ -590,6 +657,7 @@ function newOrderForm(f, obj) {
     return () => ({
         identifiers: identifiers.values(),
         profile: profile.value || undefined,
+        replaces: replaces.value || undefined,
         notBefore: isoTime(notBefore),
         notAfter: isoTime(notAfter),
     });
@@ -643,6 +711,138 @@ function finalizeForm(f, order, ctx) {
         if (csrKeyName) store.put({...store.get(url), csrKey: csrKeyName});
     };
     return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
+}
+
+/**
+ * Change an account's key. RFC 8555 §7.3.5. The payload is itself a JWS, signed
+ * by the new key: its two halves are filled in for the key chosen here and can
+ * be edited, and whatever they read is signed with that key to make the payload.
+ * @type {FormBuilder}
+ */
+function keyChangeForm(f, obj, ctx) {
+    const account = /** @type {import("./acme.js").AcmeAccount} */ (obj);
+    const picker = keyPicker('new-account-key', 'key',
+        (name) => name === account.keyName ? `${name} (the current key)` : name);
+    const status = hintText('');
+    const innerProtected = textarea('short');
+    innerProtected.id = 'inner-protected';
+    const innerPayload = textarea('short');
+    innerPayload.id = 'inner-payload';
+
+    /** The inner JWS as it was last signed, and the key that signed it. */
+    let inner = null;
+    let innerKey = '';
+    // Each async step bumps this so a slow one can't overwrite a newer one.
+    let seq = 0;
+
+    /** Sign the two halves as they read now, and hand the composer its new payload. */
+    const sign = async () => {
+        const mine = ++seq;
+        const key = picker.value;
+        let signed = null;
+        status.innerText = '';
+        if (key !== '' && innerProtected.value !== '') {
+            try {
+                signed = JSON.parse(await signText({
+                    env, key, protectedText: innerProtected.value, payloadText: innerPayload.value,
+                }));
+            } catch (e) {
+                status.innerText = `Could not sign with ${key}: ${e.message || e}`;
+            }
+        }
+        if (mine !== seq) return;
+        inner = signed;
+        innerKey = key;
+        f.dispatchEvent(new Event('change'));
+    };
+
+    /** Fill both halves in for the chosen key. */
+    const fill = async () => {
+        const mine = ++seq;
+        let parts = null;
+        if (picker.value !== '') {
+            try {
+                parts = await account.keyChangeInner(picker.value);
+            } catch (e) {
+                status.innerText = `${e.message || e}`;
+            }
+        }
+        if (mine !== seq) return;
+        innerProtected.value = parts ? JSON.stringify(parts.protected, null, 2) : '';
+        innerPayload.value = parts ? JSON.stringify(parts.payload, null, 2) : '';
+        await sign();
+    };
+
+    const genBtn = button('Generate key', async () => {
+        genBtn.disabled = true;
+        try {
+            await picker.resolve();
+        } catch (e) {
+            status.innerText = `${e.message || e}`;
+        } finally {
+            genBtn.disabled = false;
+        }
+    });
+    picker.onChange = () => {
+        genBtn.hidden = picker.value !== '';
+        fill();
+    };
+    picker.row.appendChild(genBtn);
+    innerProtected.addEventListener('input', sign);
+    innerPayload.addEventListener('input', sign);
+
+    f.append(
+        formRow('New account key', picker.select, picker.row, status),
+        formRow('Inner protected header', innerProtected),
+        formRow('Inner payload', innerPayload));
+
+    // The server has switched keys, so our record of the account must too.
+    ctx.onAccepted = () => {
+        if (innerKey !== '') rekeyAccount(env, account.url, innerKey);
+    };
+    picker.onChange();
+    return () => inner ?? {};
+}
+
+/** CRLReason codes (RFC 5280 §5.3.1) a revocation request may carry. */
+const REVOCATION_REASONS = [
+    [0, 'unspecified'], [1, 'keyCompromise'], [2, 'cACompromise'], [3, 'affiliationChanged'], [4, 'superseded'],
+    [5, 'cessationOfOperation'], [6, 'certificateHold'], [8, 'removeFromCRL'], [9, 'privilegeWithdrawn'],
+    [10, 'aACompromise'],
+];
+
+/**
+ * Revoke a certificate. RFC 8555 §7.6. On a certificate the leaf is filled
+ * in, and if we hold the certificate's own key the request can be signed with
+ * that instead of the account key; on an account any certificate can be pasted.
+ * @type {FormBuilder}
+ */
+function revokeCertForm(f, obj, ctx) {
+    const cert = obj instanceof AcmeCertificate ? obj : null;
+    const certInput = textarea('rawObject', cert?.resource.chain[0] ?? '');
+    certInput.id = 'revoke-certificate';
+    certInput.placeholder = '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----';
+    const reason = el('select', {id: 'revoke-reason'},
+        option('', 'None'), ...REVOCATION_REASONS.map(([code, name]) => option(String(code), `${code}: ${name}`)));
+    f.append(formRow('Certificate (PEM or Base64url-encoded DER)', certInput), formRow('Reason (optional)', reason));
+
+    const certKey = cert?.certificateKey;
+    if (certKey && env.keyStore.list().includes(certKey)) {
+        const account = obj.request('revokeCert');
+        const signer = el('select', {id: 'revoke-signer'},
+            option('account', `Account key (${account.key})`), option('certificate', `Certificate key (${certKey})`));
+        signer.addEventListener('change', () => {
+            // The certificate's key belongs to no account, so it introduces itself.
+            ctx.setKey(signer.value === 'certificate' ? certKey : account.key);
+            ctx.setKid(signer.value === 'certificate' ? '' : account.kid ?? '');
+        });
+        f.appendChild(formRow('Sign with', signer));
+    }
+
+    return () => ({
+        certificate: pemToB64url(certInput.value),
+        reason: reason.value === '' ? undefined : Number(reason.value),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -972,7 +1172,7 @@ function renderRequester(cfg) {
     // ---- centre pane: the form only edits the payload ----
     const form = el('form');
     /** @type {FormCtx} */
-    const ctx = {setKey: () => {}, onKeyChange: null, onStored: null};
+    const ctx = {setKey: () => {}, setKid: () => {}, onKeyChange: null, onStored: null, onAccepted: null};
     const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
     if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
@@ -1112,6 +1312,7 @@ function renderRequester(cfg) {
         refreshKeyOptions(name);
         composer.setKey(name);
     };
+    ctx.setKid = (kid) => composer.setKid(kid);
     payloadArea.addEventListener('input', () => composer.setPayload(payloadArea.value));
     protectedArea.addEventListener('input', () => composer.setProtectedHeader(protectedArea.value));
     signedArea.addEventListener('input', () => composer.setSigned(signedArea.value));
@@ -1126,6 +1327,7 @@ function renderRequester(cfg) {
         try {
             const {result, stored, badNonceRetry} = await composer.submit(
                 {name: cfg.getName ? cfg.getName() : request.name});
+            if (result.ok) ctx.onAccepted?.();
             if (stored) {
                 ctx.onStored?.(result.targetUrl);
                 viewObject(result.targetUrl); // shows the stored exchange in the right-hand panel

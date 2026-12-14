@@ -1,6 +1,7 @@
-import {protect, sign} from "./jws.js";
-import {jwkThumbprint} from "./keys.js";
-import {b64url} from "./encoding.js";
+import {protect, sign, externalAccountBinding} from "./jws.js";
+import {jwkThumbprint, keyTypeOf, publicJwk} from "./keys.js";
+import {b64url, pemToB64url, pemToDer} from "./encoding.js";
+import {parseCertificate, ariCertId} from "./x509.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -183,6 +184,7 @@ export function deleteObjectTree(env, url) {
  * @property {string | null} type - storage type of the reply; null when there is nothing to store
  * @property {string} parent - parent of the stored reply
  * @property {string} name - name of the stored reply
+ * @property {string} [storeAt] - URL the reply is stored at if it has no Location; defaults to the request URL
  */
 
 /** @param {Env} env @param {string} name */
@@ -222,6 +224,7 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @property {string | null} type - storage type for the reply; null to send without storing (e.g. newNonce)
  * @property {string} parent
  * @property {string} [name]
+ * @property {string} [storeAt] - where to store a reply with no Location; defaults to `url`
  * @property {string} [key] - signing key name to record on the stored object
  * @property {string | null} [directoryUrl] - directory whose nonce pool gets the reply's Replay-Nonce
  */
@@ -246,7 +249,7 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @param {SubmitOpts} opts
  * @returns {Promise<SubmitResult>}
  */
-export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', key, directoryUrl}) {
+export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', storeAt = url, key, directoryUrl}) {
     const hasBody = method !== 'GET' && method !== 'HEAD';
     const lastRequest = {method, url, headers, body: hasBody ? body : ''};
     const response = await env.fetch(url, hasBody ? {method, headers, body} : {method, headers});
@@ -263,7 +266,7 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
         contentType: response.headers.get('Content-Type'),
     };
 
-    const targetUrl = response.headers.get('Location') || url;
+    const targetUrl = response.headers.get('Location') || storeAt;
     let resource = null;
     /** @type {string | undefined} */
     let error;
@@ -293,7 +296,7 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
             // and never when the URL the reply gives it belongs to something else.
             if (existing && (child.resource === undefined || existing.type !== child.type)) continue;
             env.objectStore.put({
-                url: child.url, type: child.type, name: '', parent: targetUrl, key,
+                url: child.url, type: child.type, name: '', parent: child.parent ?? targetUrl, key,
                 ...existing, resource: child.resource ?? null,
             });
         }
@@ -339,6 +342,7 @@ export async function sendRequest(env, request, payload = request.payload) {
  * @property {string} label
  * @property {string} type - storage type of the child
  * @property {any} [resource] - the child itself, when the parent's reply embeds it
+ * @property {string} [parent] - where a new stub goes in the tree, if not under the object naming it
  */
 
 /** @typedef {Array<[string, string]>} Fields */
@@ -422,15 +426,17 @@ export class AcmeObject {
     }
 
     /**
-     * A JWS POST from this object's account whose reply replaces this object.
+     * A JWS POST from this object's account whose reply replaces this object
+     * (or, with no `type`, is not stored).
      * @param {string} url
-     * @param {string} type
+     * @param {string | null} type
      * @param {any} payload
      * @returns {AcmeRequest}
      */
     signedRequest(url, type, payload) {
         return {
-            url, type, payload, parent: this.parent, name: this.name,
+            // The reply is this object, whatever URL the request went to (an order's finalize URL, say).
+            url, type, payload, parent: this.parent, name: this.name, storeAt: this.url,
             authenticated: true, method: 'POST',
             key: this.keyName || '', kid: this.accountUrl, directoryUrl: this.directoryUrl,
         };
@@ -449,9 +455,23 @@ export class AcmeDirectory extends AcmeObject {
     }
 
     /** The methods that need no account; the rest are on AcmeAccount. */
-    methodNames() { return ['newNonce', 'newAccount', 'renewalInfo']; }
+    methodNames() { return ['newNonce', 'newAccount']; }
 
     methodEnabled(name) { return this.resource?.[name] !== undefined; }
+
+    /**
+     * The `externalAccountBinding` for a newAccount payload (RFC 8555 §7.3.4):
+     * the account key, bound to the CA's key identifier with its MAC key.
+     * @param {string} keyName - the new account's key
+     * @param {string} kid - the key identifier the CA handed out
+     * @param {string} macKey - the MAC key the CA handed out, base64url
+     */
+    async externalAccountBinding(keyName, kid, macKey) {
+        const url = this.resource?.newAccount;
+        if (url === undefined) throw new Error('directory does not advertise newAccount');
+        const {publicKey} = await loadKey(this.env, keyName);
+        return externalAccountBinding(this.env.subtle, publicKey, {kid, macKey, url});
+    }
 
     /**
      * @param {string} method
@@ -473,8 +493,6 @@ export class AcmeDirectory extends AcmeObject {
                 return {...signed, authenticated: false, method: 'GET', payload: '', type: 'directory', parent: '', name: this.name};
             case 'newNonce':
                 return {...signed, authenticated: false, method: 'HEAD', payload: ''};
-            case 'renewalInfo':
-                return {...signed, authenticated: false, method: 'GET', payload: ''};
             // No account yet, so the key introduces itself.
             case 'newAccount':
                 return {...signed, kid: null, type: 'account', parent: this.url};
@@ -493,21 +511,113 @@ export class AcmeDirectory extends AcmeObject {
 export class AcmeAccount extends AcmeObject {
     displayFields() {
         const r = this.resource;
-        const out = fields(r, ['status', 'termsOfServiceAgreed', 'orders']);
+        const out = fields(r, ['status', 'termsOfServiceAgreed']);
         if (Array.isArray(r?.contact)) out.push(['contact', r.contact.join(', ')]);
         return out;
     }
 
-    /** Directory operations, made as this account. */
-    methodNames() { return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange']; }
+    /** The list of the account's orders, if the server keeps one (RFC 8555 §7.1.2.1). */
+    children() {
+        const orders = this.resource?.orders;
+        return typeof orders === 'string' ? [{url: orders, label: 'orders', type: 'orders'}] : [];
+    }
 
-    methodEnabled(name) { return !!this.directory?.methodEnabled(name); }
+    /** Directory operations, made as this account, then what can be done to the account itself. */
+    methodNames() { return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange', 'update', 'deactivate']; }
+
+    methodEnabled(name) {
+        if (name === 'update' || name === 'deactivate') return true;
+        return !!this.directory?.methodEnabled(name);
+    }
 
     request(method) {
         if (method === 'reload') return super.request(method);
+        // RFC 8555 §7.3.2 and §7.3.6: both are a POST of the changed fields to the account.
+        if (method === 'update') return this.signedRequest(this.url, 'account', {contact: this.resource?.contact ?? []});
+        if (method === 'deactivate') return this.signedRequest(this.url, 'account', {status: 'deactivated'});
         const directory = this.directory;
         if (!directory) throw new Error(`no directory stored for ${this.url}`);
         return directory.request(method, this);
+    }
+
+    /**
+     * The two halves of the inner JWS of a key change (RFC 8555 §7.3.5), which
+     * the new key signs to show it agrees: a header naming the new key and the
+     * keyChange URL (and no nonce), and a payload naming this account and its
+     * current key.
+     * @param {string} newKeyName
+     * @returns {Promise<{protected: object, payload: object}>}
+     */
+    async keyChangeInner(newKeyName) {
+        const url = this.directory?.resource?.keyChange;
+        if (url === undefined) throw new Error('directory does not advertise keyChange');
+        const newKey = await loadKey(this.env, newKeyName);
+        const oldKey = await loadKey(this.env, this.keyName || '');
+        return {
+            protected: {
+                alg: keyTypeOf(newKey.privateKey).jwsAlg,
+                jwk: await publicJwk(this.env.subtle, newKey.publicKey),
+                url,
+            },
+            payload: {account: this.url, oldKey: await publicJwk(this.env.subtle, oldKey.publicKey)},
+        };
+    }
+
+    /**
+     * The payload of a keyChange request: the inner JWS, signed by the new
+     * key. The request itself is signed by the current key, as usual.
+     * @param {string} newKeyName
+     * @returns {Promise<object>}
+     */
+    async keyChangePayload(newKeyName) {
+        const inner = await this.keyChangeInner(newKeyName);
+        return JSON.parse(await signText({
+            env: this.env, key: newKeyName,
+            protectedText: JSON.stringify(inner.protected), payloadText: JSON.stringify(inner.payload),
+        }));
+    }
+}
+
+/**
+ * Record that an account now signs with another key, once the server has
+ * accepted a key change: on the account and on everything stored under it
+ * that signed with the old one.
+ * @param {Env} env
+ * @param {string} accountUrl
+ * @param {string} newKeyName
+ */
+export function rekeyAccount(env, accountUrl, newKeyName) {
+    const oldKeyName = env.objectStore.get(accountUrl)?.key;
+    for (const {object} of objectTree(env, accountUrl)) {
+        if (object.key === oldKeyName) env.objectStore.put({...object, key: newKeyName});
+    }
+}
+
+/**
+ * An account's list of orders (RFC 8555 §7.1.2.1): order URLs, possibly
+ * continued on another page named by a Link: rel="next" header.
+ */
+export class AcmeOrderList extends AcmeObject {
+    /** @returns {Fields} */
+    displayFields() {
+        const orders = this.resource?.orders;
+        return Array.isArray(orders) ? [['orders', String(orders.length)]] : [];
+    }
+
+    /**
+     * The orders belong to the account, so that is where ones we haven't seen
+     * are filed, beside those made here with newOrder. A further page is filed
+     * under this one.
+     */
+    children() {
+        const orders = this.resource?.orders;
+        /** @type {ChildRef[]} */
+        const out = (Array.isArray(orders) ? orders : []).filter((url) => typeof url === 'string')
+            .map((url) => ({url, label: 'order', type: 'order', parent: this.accountUrl ?? undefined}));
+        for (const link of parseLinkHeaders(this.stored.lastResponse?.headers || [])) {
+            if (link.params.rel === 'next') out.push({url: link.url, label: 'next page', type: 'orders'});
+        }
+        return out;
     }
 }
 
@@ -546,12 +656,7 @@ export class AcmeOrder extends AcmeObject {
      * @param {string} csr
      */
     static normalizeCsr(csr) {
-        const v = csr.trim();
-        if (!v.startsWith('-----BEGIN')) return v;
-        return v
-            .replace(/-----(BEGIN|END) CERTIFICATE REQUEST-----/g, '')
-            .replace(/\s+/g, '')
-            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return pemToB64url(csr);
     }
 }
 
@@ -569,6 +674,14 @@ export class AcmeAuthorization extends AcmeObject {
         const challenges = this.resource?.challenges;
         if (!Array.isArray(challenges)) return [];
         return challenges.map((ch) => ({url: ch.url, label: ch.type, type: 'challenge', resource: ch}));
+    }
+
+    methodNames() { return ['deactivate']; }
+
+    /** RFC 8555 §7.5.2. */
+    request(method) {
+        if (method === 'deactivate') return this.signedRequest(this.url, 'authorization', {status: 'deactivated'});
+        return super.request(method);
     }
 }
 
@@ -718,16 +831,79 @@ export class AcmeCertificate extends AcmeObject {
         return {pem: text, chain: splitPemChain(text)};
     }
 
+    /**
+     * The leaf certificate, read: null if it hasn't been fetched or isn't a
+     * certificate we can read (it is whatever the server sent).
+     * @returns {import("./x509.js").ParsedCertificate | null}
+     */
+    get leaf() {
+        try {
+            return parseCertificate(pemToDer(this.resource.chain[0]));
+        } catch {
+            return null;
+        }
+    }
+
+    /** The leaf's identifier for renewal information and for an order's `replaces` (RFC 9773 §4.1). */
+    get ariCertId() {
+        const leaf = this.leaf;
+        return leaf ? ariCertId(leaf) : null;
+    }
+
+    /** Where the server keeps this certificate's renewal information, if it says it keeps any. */
+    get renewalInfoUrl() {
+        const base = this.directory?.resource?.renewalInfo;
+        const id = this.ariCertId;
+        return typeof base === 'string' && id ? `${base.replace(/\/$/, '')}/${id}` : null;
+    }
+
     displayFields() {
         /** @type {Fields} */
         const out = [];
+        const leaf = this.leaf;
+        if (leaf) {
+            out.push(
+                ['names', leaf.names.map(formatIdentifier).join(', ')],
+                ...(leaf.subject ? [/** @type {[string, string]} */ (['subject', leaf.subject])] : []),
+                ['issuer', leaf.issuer],
+                ['serial', leaf.serialHex],
+                ['notBefore', leaf.notBefore],
+                ['notAfter', leaf.notAfter]);
+        }
         if (Array.isArray(this.resource?.chain)) out.push(['chain length', String(this.resource.chain.length)]);
         return out;
     }
 
-    /** The alternate chains the server offered alongside this one. */
+    methodNames() { return ['revokeCert']; }
+
+    methodEnabled(name) { return !!this.resource?.chain?.[0] && !!this.directory?.methodEnabled(name); }
+
+    /**
+     * RFC 8555 §7.6: the leaf goes to the directory's revokeCert URL, signed
+     * by the account. (It may instead be signed by the certificate's own key,
+     * with no `kid`: see `certificateKey`.)
+     * @param {string} method
+     */
+    request(method) {
+        if (method !== 'revokeCert') return super.request(method);
+        const url = this.directory?.resource?.revokeCert;
+        if (url === undefined) throw new Error('directory does not advertise revokeCert');
+        return this.signedRequest(url, null, {certificate: pemToB64url(this.resource?.chain?.[0] ?? '')});
+    }
+
+    /** Name of the key this certificate is for (the one that signed its order's CSR), if we know it. */
+    get certificateKey() {
+        const order = this.env.objectStore.get(findAncestor(this.env.objectStore, this.url, 'order') || '');
+        return order?.csrKey || '';
+    }
+
+    /** The alternate chains the server offered alongside this one, and its renewal information. */
     children() {
-        return this.alternateLinks().map((url) => ({url, label: 'alternate chain', type: 'certificate'}));
+        /** @type {ChildRef[]} */
+        const out = this.alternateLinks().map((url) => ({url, label: 'alternate chain', type: 'certificate'}));
+        const renewalInfo = this.renewalInfoUrl;
+        if (renewalInfo) out.push({url: renewalInfo, label: 'renewalInfo', type: 'renewalInfo'});
+        return out;
     }
 
     /**
@@ -743,14 +919,40 @@ export class AcmeCertificate extends AcmeObject {
     }
 }
 
+/**
+ * A certificate's renewal information (RFC 9773 §4.2): when the server would
+ * like it renewed. Public, so it is fetched with a plain GET.
+ */
+export class AcmeRenewalInfo extends AcmeObject {
+    displayFields() {
+        const r = this.resource;
+        /** @type {Fields} */
+        const out = [];
+        if (r?.suggestedWindow?.start !== undefined) out.push(['window start', String(r.suggestedWindow.start)]);
+        if (r?.suggestedWindow?.end !== undefined) out.push(['window end', String(r.suggestedWindow.end)]);
+        out.push(...fields(r, ['explanationURL']));
+        // How long to wait before asking again (§4.3.2).
+        const retryAfter = this.stored.lastResponse?.headers.find(([name]) => name.toLowerCase() === 'retry-after');
+        if (retryAfter) out.push(['retry after', retryAfter[1]]);
+        return out;
+    }
+
+    request(method) {
+        if (method !== 'reload') return super.request(method);
+        return {...this.signedRequest(this.url, this.type, ''), authenticated: false, method: 'GET'};
+    }
+}
+
 /** @type {Record<string, typeof AcmeObject>} */
 const TYPE_REGISTRY = {
     directory: AcmeDirectory,
     account: AcmeAccount,
+    orders: AcmeOrderList,
     order: AcmeOrder,
     authorization: AcmeAuthorization,
     challenge: AcmeChallenge,
     certificate: AcmeCertificate,
+    renewalInfo: AcmeRenewalInfo,
 };
 
 /** @param {string} type */

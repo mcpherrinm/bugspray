@@ -16,6 +16,18 @@ export function b64url(bytes) {
 }
 
 /**
+ * The bytes of a base64url string. Padding and the standard alphabet are
+ * accepted too, since keys handed out by other tools come either way.
+ * @param {string} text
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function b64urlToBytes(text) {
+    const standard = text.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    if (!/^[A-Za-z0-9+/]*$/.test(standard) || standard.length % 4 === 1) throw new Error('not valid base64url');
+    return Uint8Array.from(atob(standard), (c) => c.charCodeAt(0));
+}
+
+/**
  * Wrap DER bytes in a PEM block with 64-character lines.
  * @param {ArrayBuffer | Uint8Array} der
  * @param {string} label - e.g. "CERTIFICATE REQUEST" or "PRIVATE KEY"
@@ -23,6 +35,29 @@ export function b64url(bytes) {
 export function toPem(der, label) {
     const body = base64(der).replace(/(.{64})/g, '$1\n').replace(/\n$/, '');
     return `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
+}
+
+/**
+ * Unpadded base64url DER from what a user might paste for a CSR or a
+ * certificate: a PEM block (the first, if there are several) or base64url DER
+ * already, which passes through trimmed.
+ * @param {string} text
+ */
+export function pemToB64url(text) {
+    const v = text.trim();
+    if (!v.startsWith('-----BEGIN')) return v;
+    const body = v.match(/-----BEGIN [^-]+-----([\s\S]*?)(-----END|$)/)[1];
+    return body.replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * The DER bytes of the first block in a PEM file.
+ * @param {string} pem
+ */
+export function pemToDer(pem) {
+    const m = pem.match(/-----BEGIN [^-]+-----([\s\S]*?)-----END/);
+    if (!m) throw new Error('not PEM');
+    return pemBodyToDer(m[1]);
 }
 
 /**
