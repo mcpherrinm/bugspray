@@ -6,6 +6,12 @@ import {
 import {jwkThumbprint} from "./keys.js";
 import {DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url} from "./testEnv.js";
 
+/** `sendRequest` with a nonce put in the pool for it. */
+function sendRequestWithNonce(env, request, payload) {
+    new NoncePool(env, DIR).add("n");
+    return sendRequest(env, request, payload);
+}
+
 describe("NoncePool", () => {
     test("hands out the newest nonce first, and each only once", () => {
         const pool = new NoncePool(fakeEnv(), DIR);
@@ -88,6 +94,7 @@ describe("requests", () => {
     });
 
     test("finalize posts to the order's finalize URL and replaces the order", async () => {
+        expect(load(await seededEnv(), ORDER).request("finalize").storeAt).toBe(ORDER);
         const env = await seededEnv();
         expect(load(env, ORDER).request("finalize")).toMatchObject(
             {url: `${ORDER}/finalize`, kid: ACCT, type: "order", parent: ACCT});
@@ -97,6 +104,61 @@ describe("requests", () => {
         const env = await seededEnv();
         expect(load(env, CHALL).request("respond")).toMatchObject(
             {url: CHALL, payload: {}, kid: ACCT, type: "challenge", parent: AUTHZ});
+    });
+
+    test("an account updates its contacts and deactivates with a POST to itself", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ACCT), resource: {status: "valid", contact: ["mailto:a@example.com"]}});
+        const account = load(env, ACCT);
+        expect(account.methodEnabled("update")).toBe(true);
+        expect(account.request("update")).toMatchObject({
+            url: ACCT, type: "account", parent: DIR, kid: ACCT, key: "k1", payload: {contact: ["mailto:a@example.com"]},
+        });
+        expect(account.request("deactivate")).toMatchObject({url: ACCT, type: "account", payload: {status: "deactivated"}});
+    });
+
+    test("an authorization deactivates with a POST to itself", async () => {
+        const env = await seededEnv();
+        expect(load(env, AUTHZ).request("deactivate")).toMatchObject({
+            url: AUTHZ, type: "authorization", parent: ORDER, kid: ACCT, payload: {status: "deactivated"},
+        });
+    });
+
+    test("a certificate is revoked at the directory's revokeCert URL, as its account, by its leaf", async () => {
+        const env = await seededEnv();
+        const leaf = "-----BEGIN CERTIFICATE-----\nMIIB+/8=\n-----END CERTIFICATE-----";
+        const issuer = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----";
+        const put = (resource) => env.objectStore.put(
+            {url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER, key: "k1", resource});
+        put({pem: `${leaf}\n${issuer}\n`, chain: [leaf, issuer]});
+
+        // Not offered until the directory says where.
+        expect(load(env, "https://ca/cert/1").methodEnabled("revokeCert")).toBe(false);
+        expect(() => load(env, "https://ca/cert/1").request("revokeCert")).toThrow("does not advertise");
+
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, revokeCert: "https://ca/revoke"}});
+        const cert = load(env, "https://ca/cert/1");
+        expect(cert.methodEnabled("revokeCert")).toBe(true);
+        expect(cert.request("revokeCert")).toMatchObject({
+            url: "https://ca/revoke", authenticated: true, type: null, kid: ACCT, key: "k1",
+            payload: {certificate: "MIIB-_8"}, directoryUrl: DIR,
+        });
+
+        // Nor on a certificate that hasn't been fetched.
+        put(null);
+        expect(load(env, "https://ca/cert/1").methodEnabled("revokeCert")).toBe(false);
+    });
+
+    test("a certificate knows the key it is for, from the order that was finalized", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/cert/1", type: "certificate", name: "", parent: ORDER, resource: null});
+        env.objectStore.put({url: "https://ca/cert/1/alt", type: "certificate", name: "", parent: "https://ca/cert/1", resource: null});
+        const cert = (url) => /** @type {AcmeCertificate} */ (load(env, url));
+        expect(cert("https://ca/cert/1").certificateKey).toBe("");
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "cert1"});
+        expect(cert("https://ca/cert/1").certificateKey).toBe("cert1");
+        expect(cert("https://ca/cert/1/alt").certificateKey).toBe("cert1");
     });
 
     test("methods the directory doesn't advertise are disabled and can't be requested", async () => {
@@ -215,6 +277,15 @@ describe("submitRequest", () => {
         expect(cert.children()).toEqual([{url: "https://ca/cert/1/alt/1", label: "alternate chain", type: "certificate"}]);
         expect(env.objectStore.get("https://ca/cert/1/alt/1")).toMatchObject(
             {type: "certificate", parent: "https://ca/cert/1", resource: null});
+    });
+
+    test("a reply with no Location is stored where the request says, not at the URL it was sent to", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {body: '{"status":"processing"}'});
+        const result = await sendRequestWithNonce(env, load(env, ORDER).request("finalize"), {csr: "AAAA"});
+        expect(result.targetUrl).toBe(ORDER);
+        expect(env.objectStore.get(ORDER).resource.status).toBe("processing");
+        expect(env.objectStore.get(`${ORDER}/finalize`)).toBeUndefined();
     });
 
     test("the key that signed an order's CSR is remembered across reloads", async () => {
@@ -357,6 +428,12 @@ describe("signText", () => {
 describe("AcmeOrder.normalizeCsr", () => {
     test("base64url DER passes through, trimmed", () => {
         expect(AcmeOrder.normalizeCsr("  abc-_123  ")).toBe("abc-_123");
+    });
+
+    test("only the first block of a pasted chain is used", () => {
+        const chain = "-----BEGIN CERTIFICATE-----\nAAA+\n-----END CERTIFICATE-----\n"
+            + "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+        expect(AcmeOrder.normalizeCsr(chain)).toBe("AAA-");
     });
 
     test("PEM becomes unpadded base64url", () => {

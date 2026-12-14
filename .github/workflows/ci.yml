@@ -19,6 +19,9 @@ jobs:
           # Pebble defaults to rejecting 5% of valid nonces; turn that off so
           # the test isn't randomly flaky.
           PEBBLE_WFE_NONCEREJECT: 0
+          # Let made-up names validate, at once, so a certificate can be issued.
+          PEBBLE_VA_ALWAYS_VALID: 1
+          PEBBLE_VA_NOSLEEP: 1
 
     steps:
       - uses: actions/checkout@v6
@@ -45,3 +48,5 @@ jobs:
 
       - name: Test (unit + pebble integration)
         run: bun test
+        env:
+          PEBBLE_ALWAYS_VALID: 1

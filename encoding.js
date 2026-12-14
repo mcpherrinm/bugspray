@@ -26,6 +26,19 @@ export function toPem(der, label) {
 }
 
 /**
+ * Unpadded base64url DER from what a user might paste for a CSR or a
+ * certificate: a PEM block (the first, if there are several) or base64url DER
+ * already, which passes through trimmed.
+ * @param {string} text
+ */
+export function pemToB64url(text) {
+    const v = text.trim();
+    if (!v.startsWith('-----BEGIN')) return v;
+    const body = v.match(/-----BEGIN [^-]+-----([\s\S]*?)(-----END|$)/)[1];
+    return body.replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
  * The DER bytes inside a PEM block's base64 body.
  * @param {string} body - base64, whitespace allowed
  * @returns {Uint8Array<ArrayBuffer>}
