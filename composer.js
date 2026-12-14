@@ -55,6 +55,7 @@ export class Composer {
     /** Each async stage bumps its counter so a slow result can't overwrite a newer one. */
     #protectedSeq = 0;
     #signSeq = 0;
+    #nonceSeq = 0;
     /** The form's last payload, as text, so that only a change to the form replaces the Payload. */
     #formPayload;
 
@@ -279,19 +280,30 @@ export class Composer {
      */
     async pickNonce() {
         if (!this.authenticated) return;
+        const seq = ++this.#nonceSeq;
         this.nonceHint = '';
         if (this.autoNonce) {
             const directory = this.env.objectStore.get(this.directoryUrl);
             if (this.pool.entries.length === 0 && directory?.resource?.newNonce) {
                 this.nonceHint = 'Pool is empty, fetching a nonce…';
                 this.onChange();
+                let hint = '';
                 try {
                     await sendRequest(this.env, new AcmeDirectory(directory, this.env).request('newNonce'));
-                    this.nonceHint = '';
                 } catch (e) {
-                    this.nonceHint = `Could not fetch a nonce: ${e.message || e}`;
+                    hint = `Could not fetch a nonce: ${e.message || e}`;
                 }
                 this.onNonceFetched();
+                // While that was out the user may have picked again, typed a
+                // nonce of their own, or stopped signing: theirs stands.
+                if (seq !== this.#nonceSeq) return;
+                if (!this.autoNonce || !this.authenticated) {
+                    this.nonceHint = '';
+                    this.refreshNonces();
+                    this.onChange();
+                    return;
+                }
+                this.nonceHint = hint;
             }
             this.nonce = this.pool.entries.at(-1)?.nonce ?? '';
             if (this.nonce === '' && this.nonceHint === '') {
@@ -310,6 +322,18 @@ export class Composer {
     // ---- sending ----
 
     /**
+     * The key to record on the stored reply: whose object it is, which is not
+     * always who signed. A request that embeds its key makes the account, so
+     * the key chosen here is the account's; anything else belongs to the
+     * account it already did, whatever key this one request was signed with.
+     * @param {boolean} authenticated
+     */
+    #keyToRecord(authenticated) {
+        if (authenticated && this.request.kid === null) return this.key;
+        return this.request.key || (authenticated ? this.key : '');
+    }
+
+    /**
      * Send the request as it reads now: the Signed JWS, or unauthenticated, a
      * plain GET/HEAD or a POST of the Payload as the raw body. If the reply
      * isn't stored, it is kept as `lastResult` and a fresh nonce is picked,
@@ -318,6 +342,7 @@ export class Composer {
      * @returns {Promise<SubmitOutcome>}
      */
     async submit({name = this.request.name} = {}) {
+        if (this.busy) throw new Error('This request is already on its way.');
         this.busy = true;
         this.onChange();
         const auth = this.authenticated;
@@ -341,7 +366,7 @@ export class Composer {
                 creates: this.request.creates,
                 // Where the reply belongs is what the object said about its own request, not one whose URL was edited.
                 storeAt: this.url === this.request.url ? this.request.storeAt : undefined,
-                key: this.key || undefined,
+                key: this.#keyToRecord(auth) || undefined,
                 directoryUrl: this.directoryUrl,
             });
             if (result.ok && this.request.type) return {result, stored: true, badNonceRetry: false};

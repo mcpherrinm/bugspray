@@ -27,6 +27,29 @@ function jws(composer) {
 
 const poolOf = (env) => new NoncePool(env, DIR).entries.map((e) => e.nonce);
 
+/**
+ * Wrap an async function so that its first call waits to be released before
+ * `then` runs; later calls go straight through.
+ * @template {(...args: any[]) => any} F
+ * @param {F} fn
+ * @param {(result: any) => any} [then] - what the held call does once released, given fn's result
+ * @returns {{fn: F, release: () => void}}
+ */
+function holdFirst(fn, then = (result) => result) {
+    /** @type {() => void} */
+    let release;
+    const held = new Promise((resolve) => { release = () => resolve(undefined); });
+    let first = true;
+    const wrapped = async (...args) => {
+        if (!first) return fn(...args);
+        first = false;
+        const result = await fn(...args);
+        await held;
+        return then(result);
+    };
+    return {fn: /** @type {any} */ (wrapped), release};
+}
+
 describe("opening a request", () => {
     test("a signed request is filled in from the object and signed once there is a nonce", async () => {
         const env = await seededEnv();
@@ -215,6 +238,59 @@ describe("edits cascade downstream, and the last edit wins", () => {
         expect(jws(c).protectedText).toBe(c.protectedHeader);
     });
 
+    test("a slow signature that fails can't wipe out the one for a newer edit", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ACCT, "newOrder");
+        const real = env.subtle;
+        const {fn, release} = holdFirst((...args) => real.sign(.../** @type {[any, any, any]} */ (args)),
+            () => { throw new Error("too late"); });
+        env.subtle = /** @type {any} */ ({sign: fn});
+        const slow = c.setPayload("one");
+        await c.setPayload("two");
+        release();
+        await slow;
+        expect(jws(c).payloadText).toBe("two");
+        expect(c).toMatchObject({signError: "", canSubmit: true});
+    });
+
+    test("a slow protected header that fails can't wipe out the one for a newer edit", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ACCT, "newOrder");
+        const realGet = env.keyStore.get.bind(env.keyStore);
+        const {fn, release} = holdFirst(realGet, () => null);
+        env.keyStore.get = fn;
+        const slow = c.setNonce("first");
+        await c.setNonce("second");
+        release();
+        await slow;
+        expect(JSON.parse(c.protectedHeader).nonce).toBe("second");
+        expect(c).toMatchObject({signError: "", canSubmit: true});
+    });
+
+    test("an error is forgotten once the next edit signs", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ACCT, "newOrder");
+        const real = env.subtle;
+        env.subtle = /** @type {any} */ ({sign: async () => { throw new Error("broken"); }});
+        await c.setPayload("one");
+        expect(c).toMatchObject({signed: "", signError: "Could not sign: broken", canSubmit: false});
+        env.subtle = real;
+        await c.setPayload("two");
+        expect(c).toMatchObject({signError: "", canSubmit: true});
+
+        const realGet = env.keyStore.get.bind(env.keyStore);
+        env.keyStore.get = async () => null;
+        await c.setNonce("x");
+        expect(c.signError).toContain("Could not build the protected header");
+        expect(c).toMatchObject({protectedHeader: "", signed: ""});
+        // Nor does it linger when what is wrong has changed.
+        await c.setNonce("");
+        expect(c).toMatchObject({signError: "", blocker: "Needs a nonce to sign."});
+        env.keyStore.get = realGet;
+        await c.setNonce("y");
+        expect(c).toMatchObject({signError: "", canSubmit: true});
+    });
+
     test("every change is announced, the last one after the signature is in", async () => {
         const env = await seededEnv();
         new NoncePool(env, DIR).add("n1");
@@ -304,6 +380,51 @@ describe("nonces", () => {
         expect(c).toMatchObject({nonce: "made-up", nonceHint: ""});
     });
 
+    test("a nonce typed while newNonce was out is not replaced by the one it brings", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {headers: {"Replay-Nonce": "fetched"}});
+        const {fn, release} = holdFirst(env.fetch);
+        env.fetch = fn;
+        const c = new Composer({env, request: load(env, ACCT).request("newOrder")});
+        const starting = c.start();
+        expect(c.nonceHint).toBe("Pool is empty, fetching a nonce…");
+        await c.setAutoNonce(false);
+        await c.setNonce("mine");
+        release();
+        await starting;
+        expect(c).toMatchObject({nonce: "mine", nonceHint: ""});
+        expect(JSON.parse(c.protectedHeader).nonce).toBe("mine");
+        // The fetched one is there to choose.
+        expect(c.nonces.map((e) => e.nonce)).toEqual(["fetched"]);
+    });
+
+    test("a newNonce that comes back after signing was turned off signs nothing", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {headers: {"Replay-Nonce": "fetched"}});
+        const {fn, release} = holdFirst(env.fetch);
+        env.fetch = fn;
+        const c = new Composer({env, request: load(env, ACCT).request("newOrder")});
+        const starting = c.start();
+        await c.setAuthenticated(false);
+        release();
+        await starting;
+        expect(c).toMatchObject({nonce: "", nonceHint: "", signed: "", authenticated: false});
+    });
+
+    test("picking twice at once leaves the later pick's answer", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {headers: {"Replay-Nonce": "fetched"}});
+        const {fn, release} = holdFirst(env.fetch, () => { throw new Error("offline"); });
+        env.fetch = fn;
+        const c = new Composer({env, request: load(env, ACCT).request("newOrder")});
+        const slow = c.start();
+        await c.pickNonce();
+        expect(c).toMatchObject({nonce: "fetched", nonceHint: ""});
+        release();
+        await slow;
+        expect(c).toMatchObject({nonce: "fetched", nonceHint: "", canSubmit: true});
+    });
+
     test("turning automatic back on picks from the pool again", async () => {
         const env = await seededEnv();
         const c = await compose(env, ACCT, "newOrder", {autoNonce: false});
@@ -375,6 +496,50 @@ describe("submit", () => {
         expect(c).toMatchObject({busy: true, canSubmit: false});
         await pending;
         expect(c.busy).toBe(false);
+    });
+
+    test("a second submit while the first is out sends nothing", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ACCT, "newOrder", {nonces: ["n1", "n2"]});
+        const calls = stubFetch(env, {status: 201, body: "{}", headers: {Location: "https://ca/order/2"}});
+        const first = c.submit();
+        await expect(c.submit()).rejects.toThrow("already on its way");
+        expect(await first).toMatchObject({stored: true});
+        expect(calls.length).toBe(1);
+        expect(poolOf(env)).toEqual(["n1"]);
+        expect(c.busy).toBe(false);
+    });
+
+    test("the stored reply keeps the key of the account it belongs to, whatever key signed this request", async () => {
+        const env = await seededEnv();
+        await env.keyStore.put("other", await generateKeyPair(env.subtle));
+        const c = await compose(env, ORDER, "reload");
+        await c.setKey("other");
+        stubFetch(env, {body: '{"status":"ready"}'});
+        expect((await c.submit()).stored).toBe(true);
+        expect(env.objectStore.get(ORDER)).toMatchObject({key: "k1", resource: {status: "ready"}});
+
+        // Unauthenticated, too: nobody signed, and it is still that account's order.
+        const plain = await compose(env, ORDER, "reload");
+        await plain.setKey("other");
+        await plain.setAuthenticated(false);
+        expect((await plain.submit()).stored).toBe(true);
+        expect(env.objectStore.get(ORDER).key).toBe("k1");
+    });
+
+    test("a new account is the one request whose chosen key is recorded: it becomes the account's", async () => {
+        const env = await seededEnv();
+        await env.keyStore.put("other", await generateKeyPair(env.subtle));
+        const c = await compose(env, DIR, "newAccount");
+        await c.setKey("other");
+        stubFetch(env, {status: 201, body: '{"status":"valid"}', headers: {Location: "https://ca/acct/2"}});
+        expect((await c.submit()).stored).toBe(true);
+        expect(env.objectStore.get("https://ca/acct/2")).toMatchObject({parent: DIR, key: "other"});
+        // The directory itself, fetched with no signature, has no key.
+        const dir = await compose(env, DIR, "reload");
+        stubFetch(env, {body: JSON.stringify(env.objectStore.get(DIR).resource)});
+        expect((await dir.submit()).stored).toBe(true);
+        expect(env.objectStore.get(DIR).key).toBeUndefined();
     });
 
     test("an error reply is kept to show, and a fresh nonce is signed in ready to go again", async () => {
