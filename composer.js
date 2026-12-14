@@ -128,6 +128,15 @@ export class Composer {
 
     get canSubmit() { return !this.busy && this.blocker === ''; }
 
+    /**
+     * Whether what is about to be sent is what the form made: its payload, to
+     * the request's own URL. A form that keeps a record of what was sent (the
+     * key behind a CSR, an account's new key) may only do so when this holds;
+     * a payload or URL edited by hand is the user's, and the form knows
+     * nothing about it.
+     */
+    get sendsFormPayload() { return this.payload === this.#formPayload && this.url === this.request.url; }
+
     /** Begin: the payload is there already; signing follows once there is a nonce. */
     start() {
         this.onChange();
