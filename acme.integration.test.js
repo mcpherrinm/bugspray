@@ -8,6 +8,10 @@
 // If pebble isn't reachable the suite skips itself. Override the directory URL
 // with PEBBLE_DIRECTORY_URL=... if you run pebble somewhere other than the
 // default https://localhost:14000/dir.
+//
+// Issuing a certificate needs validation to succeed for a made-up name. Start
+// pebble with PEBBLE_VA_ALWAYS_VALID=1 (and PEBBLE_VA_NOSLEEP=1 so it doesn't
+// dawdle) and set PEBBLE_ALWAYS_VALID=1 here to run those tests too; CI does.
 
 import {test, expect, describe, beforeAll, afterAll} from "bun:test";
 import {mkdtempSync, rmSync} from "node:fs";
@@ -16,11 +20,13 @@ import {join} from "node:path";
 import {buildNodeEnv} from "./nodeEnv.js";
 import {AcmeDirectory, NoncePool, fromStored, sendRequest} from "./acme.js";
 import {generateKeyPair} from "./keys.js";
+import {generateKeyAndCsr} from "./csr.js";
 
 // Pebble uses a self-signed cert; trust it for the duration of these tests.
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
 const PEBBLE_URL = process.env.PEBBLE_DIRECTORY_URL || "https://localhost:14000/dir";
+const ALWAYS_VALID = process.env.PEBBLE_ALWAYS_VALID === "1";
 
 const reachable = await fetch(PEBBLE_URL, {signal: AbortSignal.timeout(2000)}).then((r) => r.ok, () => false);
 if (!reachable) {
@@ -30,6 +36,8 @@ if (!reachable) {
 describe.skipIf(!reachable)("ACME flow against pebble", () => {
     /** @type {string} */ let tmpDir;
     /** @type {import("./browserEnv.js").Env} */ let env;
+    /** Set by the first test, which the rest build on. */
+    /** @type {string} */ let accountUrl;
 
     beforeAll(() => {
         tmpDir = mkdtempSync(join(tmpdir(), "bugspray-itest-"));
@@ -75,7 +83,7 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         const acctResult = await call(PEBBLE_URL, 'newAccount',
             {termsOfServiceAgreed: true, contact: ['mailto:test@example.com']}, 'test-key');
         expect(acctResult.ok).toBe(true);
-        const accountUrl = acctResult.targetUrl;
+        accountUrl = acctResult.targetUrl;
         expect(env.objectStore.get(accountUrl)).toMatchObject({
             type: 'account', parent: PEBBLE_URL, key: 'test-key', resource: {status: 'valid'},
         });
@@ -111,5 +119,69 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         const challenge = env.objectStore.get(challengeUrl).resource;
         expect(challenge).toMatchObject({type: 'http-01', status: 'pending'});
         expect(challenge.token).toBeString();
+
+        // 7. The authorization can be given up.
+        expect((await call(authzUrl, 'deactivate')).ok).toBe(true);
+        expect(env.objectStore.get(authzUrl).resource.status).toBe('deactivated');
+    }, 30000);
+
+    /**
+     * Reload `url` until its status is one of `wanted`.
+     * @param {string} url
+     * @param {string[]} wanted
+     */
+    async function waitFor(url, wanted) {
+        for (let attempt = 0; attempt < 50; attempt++) {
+            const result = await call(url, 'reload');
+            expect(result.ok).toBe(true);
+            if (wanted.includes(result.resource.status)) return result.resource;
+            await Bun.sleep(100);
+        }
+        throw new Error(`${url} never became ${wanted.join(' or ')}`);
+    }
+
+    test("an account changes its contacts", async () => {
+        const request = fromStored(env.objectStore.get(accountUrl), env).request('update');
+        expect(request.payload).toEqual({contact: ['mailto:test@example.com']});
+        expect((await call(accountUrl, 'update', {contact: ['mailto:changed@example.com']})).ok).toBe(true);
+        expect(env.objectStore.get(accountUrl)).toMatchObject({
+            type: 'account', parent: PEBBLE_URL, key: 'test-key', resource: {contact: ['mailto:changed@example.com']},
+        });
+    }, 30000);
+
+    test.skipIf(!ALWAYS_VALID)("respond → finalize → certificate → revokeCert", async () => {
+        const identifiers = [{type: 'dns', value: `issue-${Date.now()}.test`}];
+        const orderUrl = (await call(accountUrl, 'newOrder', {identifiers})).targetUrl;
+        const [authzUrl] = env.objectStore.get(orderUrl).resource.authorizations;
+        const authz = (await call(authzUrl, 'reload')).resource;
+
+        expect((await call(authz.challenges.find((ch) => ch.type === 'http-01').url, 'respond')).ok).toBe(true);
+        await waitFor(authzUrl, ['valid']);
+        await waitFor(orderUrl, ['ready']);
+
+        const {base64url} = await generateKeyAndCsr(env.subtle, identifiers);
+        // Pebble's finalize reply has no Location: it is still this order.
+        expect((await call(orderUrl, 'finalize', {csr: base64url})).targetUrl).toBe(orderUrl);
+        expect(env.objectStore.get(env.objectStore.get(orderUrl).resource.finalize)).toBeUndefined();
+        const order = await waitFor(orderUrl, ['valid']);
+
+        // The certificate was filed under the order as a stub; fetch it.
+        expect(env.objectStore.get(order.certificate)).toMatchObject({type: 'certificate', parent: orderUrl});
+        expect((await call(order.certificate, 'reload')).ok).toBe(true);
+        const cert = fromStored(env.objectStore.get(order.certificate), env);
+        expect(cert.resource.chain.length).toBeGreaterThan(0);
+        expect(cert.methodEnabled('revokeCert')).toBe(true);
+
+        // Revoke it as the account, and again to see the server noticed.
+        expect((await call(order.certificate, 'revokeCert')).ok).toBe(true);
+        const again = await call(order.certificate, 'revokeCert');
+        expect(again.ok).toBe(false);
+        expect(again.lastResponse.body).toContain('alreadyRevoked');
+    }, 60000);
+
+    test("an account deactivates itself, and can do nothing afterwards", async () => {
+        expect((await call(accountUrl, 'deactivate')).ok).toBe(true);
+        expect(env.objectStore.get(accountUrl).resource.status).toBe('deactivated');
+        expect((await call(accountUrl, 'newOrder', {identifiers: [{type: 'dns', value: 'late.test'}]})).ok).toBe(false);
     }, 30000);
 });

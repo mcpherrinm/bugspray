@@ -338,6 +338,7 @@ export class Composer {
                 type: this.request.type,
                 parent: this.request.parent,
                 name,
+                storeAt: this.request.storeAt,
                 key: this.key || undefined,
                 directoryUrl: this.directoryUrl,
             });

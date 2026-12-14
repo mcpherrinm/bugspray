@@ -1,6 +1,6 @@
 import {protect, sign} from "./jws.js";
 import {jwkThumbprint} from "./keys.js";
-import {b64url} from "./encoding.js";
+import {b64url, pemToB64url} from "./encoding.js";
 
 /**
  * @typedef {import("./browserEnv.js").Env} Env
@@ -183,6 +183,7 @@ export function deleteObjectTree(env, url) {
  * @property {string | null} type - storage type of the reply; null when there is nothing to store
  * @property {string} parent - parent of the stored reply
  * @property {string} name - name of the stored reply
+ * @property {string} [storeAt] - URL the reply is stored at if it has no Location; defaults to the request URL
  */
 
 /** @param {Env} env @param {string} name */
@@ -222,6 +223,7 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @property {string | null} type - storage type for the reply; null to send without storing (e.g. newNonce)
  * @property {string} parent
  * @property {string} [name]
+ * @property {string} [storeAt] - where to store a reply with no Location; defaults to `url`
  * @property {string} [key] - signing key name to record on the stored object
  * @property {string | null} [directoryUrl] - directory whose nonce pool gets the reply's Replay-Nonce
  */
@@ -246,7 +248,7 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @param {SubmitOpts} opts
  * @returns {Promise<SubmitResult>}
  */
-export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', key, directoryUrl}) {
+export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', storeAt = url, key, directoryUrl}) {
     const hasBody = method !== 'GET' && method !== 'HEAD';
     const lastRequest = {method, url, headers, body: hasBody ? body : ''};
     const response = await env.fetch(url, hasBody ? {method, headers, body} : {method, headers});
@@ -263,7 +265,7 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
         contentType: response.headers.get('Content-Type'),
     };
 
-    const targetUrl = response.headers.get('Location') || url;
+    const targetUrl = response.headers.get('Location') || storeAt;
     let resource = null;
     /** @type {string | undefined} */
     let error;
@@ -422,15 +424,17 @@ export class AcmeObject {
     }
 
     /**
-     * A JWS POST from this object's account whose reply replaces this object.
+     * A JWS POST from this object's account whose reply replaces this object
+     * (or, with no `type`, is not stored).
      * @param {string} url
-     * @param {string} type
+     * @param {string | null} type
      * @param {any} payload
      * @returns {AcmeRequest}
      */
     signedRequest(url, type, payload) {
         return {
-            url, type, payload, parent: this.parent, name: this.name,
+            // The reply is this object, whatever URL the request went to (an order's finalize URL, say).
+            url, type, payload, parent: this.parent, name: this.name, storeAt: this.url,
             authenticated: true, method: 'POST',
             key: this.keyName || '', kid: this.accountUrl, directoryUrl: this.directoryUrl,
         };
@@ -498,13 +502,19 @@ export class AcmeAccount extends AcmeObject {
         return out;
     }
 
-    /** Directory operations, made as this account. */
-    methodNames() { return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange']; }
+    /** Directory operations, made as this account, then what can be done to the account itself. */
+    methodNames() { return ['newNonce', 'newOrder', 'newAuthz', 'revokeCert', 'keyChange', 'update', 'deactivate']; }
 
-    methodEnabled(name) { return !!this.directory?.methodEnabled(name); }
+    methodEnabled(name) {
+        if (name === 'update' || name === 'deactivate') return true;
+        return !!this.directory?.methodEnabled(name);
+    }
 
     request(method) {
         if (method === 'reload') return super.request(method);
+        // RFC 8555 §7.3.2 and §7.3.6: both are a POST of the changed fields to the account.
+        if (method === 'update') return this.signedRequest(this.url, 'account', {contact: this.resource?.contact ?? []});
+        if (method === 'deactivate') return this.signedRequest(this.url, 'account', {status: 'deactivated'});
         const directory = this.directory;
         if (!directory) throw new Error(`no directory stored for ${this.url}`);
         return directory.request(method, this);
@@ -546,12 +556,7 @@ export class AcmeOrder extends AcmeObject {
      * @param {string} csr
      */
     static normalizeCsr(csr) {
-        const v = csr.trim();
-        if (!v.startsWith('-----BEGIN')) return v;
-        return v
-            .replace(/-----(BEGIN|END) CERTIFICATE REQUEST-----/g, '')
-            .replace(/\s+/g, '')
-            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return pemToB64url(csr);
     }
 }
 
@@ -569,6 +574,14 @@ export class AcmeAuthorization extends AcmeObject {
         const challenges = this.resource?.challenges;
         if (!Array.isArray(challenges)) return [];
         return challenges.map((ch) => ({url: ch.url, label: ch.type, type: 'challenge', resource: ch}));
+    }
+
+    methodNames() { return ['deactivate']; }
+
+    /** RFC 8555 §7.5.2. */
+    request(method) {
+        if (method === 'deactivate') return this.signedRequest(this.url, 'authorization', {status: 'deactivated'});
+        return super.request(method);
     }
 }
 
@@ -723,6 +736,29 @@ export class AcmeCertificate extends AcmeObject {
         const out = [];
         if (Array.isArray(this.resource?.chain)) out.push(['chain length', String(this.resource.chain.length)]);
         return out;
+    }
+
+    methodNames() { return ['revokeCert']; }
+
+    methodEnabled(name) { return !!this.resource?.chain?.[0] && !!this.directory?.methodEnabled(name); }
+
+    /**
+     * RFC 8555 §7.6: the leaf goes to the directory's revokeCert URL, signed
+     * by the account. (It may instead be signed by the certificate's own key,
+     * with no `kid`: see `certificateKey`.)
+     * @param {string} method
+     */
+    request(method) {
+        if (method !== 'revokeCert') return super.request(method);
+        const url = this.directory?.resource?.revokeCert;
+        if (url === undefined) throw new Error('directory does not advertise revokeCert');
+        return this.signedRequest(url, null, {certificate: pemToB64url(this.resource?.chain?.[0] ?? '')});
+    }
+
+    /** Name of the key this certificate is for (the one that signed its order's CSR), if we know it. */
+    get certificateKey() {
+        const order = this.env.objectStore.get(findAncestor(this.env.objectStore, this.url, 'order') || '');
+        return order?.csrKey || '';
     }
 
     /** The alternate chains the server offered alongside this one. */

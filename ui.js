@@ -7,7 +7,7 @@ import {
 } from "./acme.js";
 import {Composer} from "./composer.js";
 import {buildCsrDer} from "./csr.js";
-import {toPem} from "./encoding.js";
+import {toPem, pemToB64url} from "./encoding.js";
 import {
     supportedKeyTypes, generateKeyPair, importKeyPair, describeKeyPair, keyTypeOf, DEFAULT_KEY_TYPE,
 } from "./keys.js";
@@ -465,6 +465,7 @@ function renderNoncePage(url) {
  * What a centre-pane form can do to the composer beside it.
  * @typedef {Object} FormCtx
  * @property {(name: string) => void} setKey - choose the signing key (e.g. one the form just generated)
+ * @property {(kid: string) => void} setKid - set the Key ID; '' embeds the signing key's public JWK
  * @property {((name: string) => void) | null} onKeyChange - set by a form that mirrors the signing key
  * @property {((url: string) => void) | null} onStored - set by a form with something to record on the stored reply
  */
@@ -479,6 +480,7 @@ const FORMS = {
     newAccount: newAccountForm,
     newOrder: newOrderForm,
     finalize: finalizeForm,
+    revokeCert: revokeCertForm,
 };
 
 /**
@@ -643,6 +645,47 @@ function finalizeForm(f, order, ctx) {
         if (csrKeyName) store.put({...store.get(url), csrKey: csrKeyName});
     };
     return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
+}
+
+/** CRLReason codes (RFC 5280 §5.3.1) a revocation request may carry. */
+const REVOCATION_REASONS = [
+    [0, 'unspecified'], [1, 'keyCompromise'], [2, 'cACompromise'], [3, 'affiliationChanged'], [4, 'superseded'],
+    [5, 'cessationOfOperation'], [6, 'certificateHold'], [8, 'removeFromCRL'], [9, 'privilegeWithdrawn'],
+    [10, 'aACompromise'],
+];
+
+/**
+ * Revoke a certificate. RFC 8555 §7.6. On a certificate the leaf is filled
+ * in, and if we hold the certificate's own key the request can be signed with
+ * that instead of the account key; on an account any certificate can be pasted.
+ * @type {FormBuilder}
+ */
+function revokeCertForm(f, obj, ctx) {
+    const cert = obj instanceof AcmeCertificate ? obj : null;
+    const certInput = textarea('rawObject', cert?.resource.chain[0] ?? '');
+    certInput.id = 'revoke-certificate';
+    certInput.placeholder = '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----';
+    const reason = el('select', {id: 'revoke-reason'},
+        option('', 'None'), ...REVOCATION_REASONS.map(([code, name]) => option(String(code), `${code}: ${name}`)));
+    f.append(formRow('Certificate (PEM or Base64url-encoded DER)', certInput), formRow('Reason (optional)', reason));
+
+    const certKey = cert?.certificateKey;
+    if (certKey && env.keyStore.list().includes(certKey)) {
+        const account = obj.request('revokeCert');
+        const signer = el('select', {id: 'revoke-signer'},
+            option('account', `Account key (${account.key})`), option('certificate', `Certificate key (${certKey})`));
+        signer.addEventListener('change', () => {
+            // The certificate's key belongs to no account, so it introduces itself.
+            ctx.setKey(signer.value === 'certificate' ? certKey : account.key);
+            ctx.setKid(signer.value === 'certificate' ? '' : account.kid ?? '');
+        });
+        f.appendChild(formRow('Sign with', signer));
+    }
+
+    return () => ({
+        certificate: pemToB64url(certInput.value),
+        reason: reason.value === '' ? undefined : Number(reason.value),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -972,7 +1015,7 @@ function renderRequester(cfg) {
     // ---- centre pane: the form only edits the payload ----
     const form = el('form');
     /** @type {FormCtx} */
-    const ctx = {setKey: () => {}, onKeyChange: null, onStored: null};
+    const ctx = {setKey: () => {}, setKid: () => {}, onKeyChange: null, onStored: null};
     const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
     if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
@@ -1112,6 +1155,7 @@ function renderRequester(cfg) {
         refreshKeyOptions(name);
         composer.setKey(name);
     };
+    ctx.setKid = (kid) => composer.setKid(kid);
     payloadArea.addEventListener('input', () => composer.setPayload(payloadArea.value));
     protectedArea.addEventListener('input', () => composer.setProtectedHeader(protectedArea.value));
     signedArea.addEventListener('input', () => composer.setSigned(signedArea.value));
