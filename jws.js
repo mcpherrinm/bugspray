@@ -1,5 +1,5 @@
 import {keyTypeOf, publicJwk} from "./keys.js";
-import {b64url} from "./encoding.js";
+import {b64url, b64urlToBytes} from "./encoding.js";
 
 /**
  * @typedef {Object} KeyStore
@@ -37,6 +37,28 @@ export async function protect(subtle, key, kid, nonce, url) {
         prot.kid = kid;
     }
     return prot;
+}
+
+/**
+ * An external account binding (RFC 8555 §7.3.4): a JWS over the account's
+ * public key, MACed with a key the CA handed out by some other means, which
+ * ties a new ACME account to an account the CA already knows. It goes in the
+ * newAccount payload as `externalAccountBinding`.
+ * @param {SubtleCrypto} subtle
+ * @param {CryptoKey} accountPublicKey
+ * @param {{kid: string, macKey: string, url: string}} opts - the CA's key identifier, its MAC key
+ *   (base64url) and the newAccount URL
+ * @returns {Promise<{protected: string, payload: string, signature: string}>}
+ */
+export async function externalAccountBinding(subtle, accountPublicKey, {kid, macKey, url}) {
+    const keyBytes = b64urlToBytes(macKey);
+    if (keyBytes.length === 0) throw new Error('the MAC key is empty');
+    const key = await subtle.importKey('raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+    const encoder = new TextEncoder();
+    const encodedProtected = b64url(encoder.encode(JSON.stringify({alg: 'HS256', kid, url})));
+    const encodedPayload = b64url(encoder.encode(JSON.stringify(await publicJwk(subtle, accountPublicKey))));
+    const mac = await subtle.sign('HMAC', key, encoder.encode(`${encodedProtected}.${encodedPayload}`));
+    return {protected: encodedProtected, payload: encodedPayload, signature: b64url(mac)};
 }
 
 /**

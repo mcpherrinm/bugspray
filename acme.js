@@ -1,4 +1,4 @@
-import {protect, sign} from "./jws.js";
+import {protect, sign, externalAccountBinding} from "./jws.js";
 import {jwkThumbprint, keyTypeOf, publicJwk} from "./keys.js";
 import {b64url, pemToB64url, pemToDer} from "./encoding.js";
 import {parseCertificate, ariCertId} from "./x509.js";
@@ -457,6 +457,20 @@ export class AcmeDirectory extends AcmeObject {
     methodNames() { return ['newNonce', 'newAccount']; }
 
     methodEnabled(name) { return this.resource?.[name] !== undefined; }
+
+    /**
+     * The `externalAccountBinding` for a newAccount payload (RFC 8555 §7.3.4):
+     * the account key, bound to the CA's key identifier with its MAC key.
+     * @param {string} keyName - the new account's key
+     * @param {string} kid - the key identifier the CA handed out
+     * @param {string} macKey - the MAC key the CA handed out, base64url
+     */
+    async externalAccountBinding(keyName, kid, macKey) {
+        const url = this.resource?.newAccount;
+        if (url === undefined) throw new Error('directory does not advertise newAccount');
+        const {publicKey} = await loadKey(this.env, keyName);
+        return externalAccountBinding(this.env.subtle, publicKey, {kid, macKey, url});
+    }
 
     /**
      * @param {string} method
