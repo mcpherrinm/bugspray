@@ -1,9 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # Pushes to main run this through deploy.yml.
+  workflow_call:
 
 jobs:
   test:
@@ -24,7 +24,7 @@ jobs:
           PEBBLE_VA_NOSLEEP: 1
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
 
