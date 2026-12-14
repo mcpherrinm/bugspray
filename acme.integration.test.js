@@ -190,14 +190,59 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         expect(again.lastResponse.body).toContain('alreadyRevoked');
     }, 60000);
 
+    test.skipIf(!ALWAYS_VALID)("a later order reuses a valid authorization, which stays where it was first filed", async () => {
+        const identifiers = [{type: 'dns', value: `reuse-${Date.now()}.test`}];
+        const firstOrder = (await call(accountUrl, 'newOrder', {identifiers})).targetUrl;
+        const [authzUrl] = env.objectStore.get(firstOrder).resource.authorizations;
+        const authz = (await call(authzUrl, 'reload')).resource;
+        const challengeUrl = authz.challenges.find((ch) => ch.type === 'http-01').url;
+        expect((await call(challengeUrl, 'respond')).ok).toBe(true);
+        await waitFor(authzUrl, ['valid']);
+
+        // Pebble reuses a valid authorization for only a share of new orders
+        // (PEBBLE_AUTHZREUSE, half by default), so ask until it does.
+        let reusing;
+        for (let attempt = 0; attempt < 30 && !reusing; attempt++) {
+            const result = await call(accountUrl, 'newOrder', {identifiers});
+            expect(result.ok).toBe(true);
+            // Every order is a new one, and each names its authorization.
+            expect(result.targetUrl).not.toBe(firstOrder);
+            const [named] = result.resource.authorizations;
+            expect(env.objectStore.get(named)).toMatchObject({type: 'authorization'});
+            if (named === authzUrl) reusing = result;
+        }
+        expect(reusing).toBeDefined();
+
+        // Nothing to do for the new order: its authorization was already valid.
+        expect(reusing.resource.status).toBe('ready');
+        // The authorization and its challenges are the ones we had, under the first order.
+        expect(env.objectStore.get(authzUrl)).toMatchObject({parent: firstOrder, resource: {status: 'valid'}});
+        expect(env.objectStore.get(challengeUrl)).toMatchObject({parent: authzUrl, resource: {status: 'valid'}});
+        expect(fromStored(env.objectStore.get(reusing.targetUrl), env).children().map((ch) => ch.url)).toEqual([authzUrl]);
+        // And it still reloads from there.
+        expect((await call(authzUrl, 'reload')).ok).toBe(true);
+        expect(env.objectStore.get(authzUrl).parent).toBe(firstOrder);
+        expect(env.objectStore.get(challengeUrl)).toMatchObject({parent: authzUrl, resource: {status: 'valid'}});
+    }, 60000);
+
     test("the account's orders list names an order just placed", async () => {
         const account = fromStored(env.objectStore.get(accountUrl), env);
         const [list] = account.children().filter((ch) => ch.type === 'orders');
         expect(env.objectStore.get(list.url)).toMatchObject({type: 'orders', parent: accountUrl, resource: null});
 
         const placed = await call(accountUrl, 'newOrder', {identifiers: [{type: 'dns', value: `listed-${Date.now()}.test`}]});
-        expect((await call(list.url, 'reload')).ok).toBe(true);
-        expect(env.objectStore.get(list.url).resource.orders).toContain(placed.targetUrl);
+        // Pebble gives the list a few orders at a time, each page linking to the
+        // next, which is filed under the page that named it.
+        const listed = [];
+        let parent = accountUrl;
+        for (let page = list.url; page; ) {
+            expect(env.objectStore.get(page)).toMatchObject({type: 'orders', parent});
+            expect((await call(page, 'reload')).ok).toBe(true);
+            listed.push(...env.objectStore.get(page).resource.orders);
+            parent = page;
+            page = fromStored(env.objectStore.get(page), env).children().find((ch) => ch.type === 'orders')?.url;
+        }
+        expect(listed).toContain(placed.targetUrl);
         // It was already filed under the account, and still is.
         expect(env.objectStore.get(placed.targetUrl).parent).toBe(accountUrl);
     }, 30000);

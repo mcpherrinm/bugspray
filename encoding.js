@@ -46,7 +46,8 @@ export function toPem(der, label) {
 export function pemToB64url(text) {
     const v = text.trim();
     if (!v.startsWith('-----BEGIN')) return v;
-    const body = v.match(/-----BEGIN [^-]+-----([\s\S]*?)(-----END|$)/)[1];
+    // A header too damaged to find leaves the text as it is: what is sent always follows what was typed.
+    const body = v.match(/-----BEGIN [^-]+-----([\s\S]*?)(-----END|$)/)?.[1] ?? v;
     return body.replace(/\s+/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 

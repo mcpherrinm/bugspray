@@ -225,7 +225,7 @@ describe("submitRequest", () => {
         stubFetch(env, {status: 201, body: JSON.stringify(order), headers: {Location: "https://ca/order/2"}});
         const result = await submitRequest({
             env, url: "https://ca/new-order", method: "POST", body: "{}",
-            type: "order", parent: ACCT, key: "k1", directoryUrl: DIR,
+            type: "order", parent: ACCT, key: "k1", directoryUrl: DIR, creates: true,
         });
         expect(result.targetUrl).toBe("https://ca/order/2");
         expect(env.objectStore.get("https://ca/order/2")).toMatchObject({type: "order", parent: ACCT, resource: order});
@@ -440,11 +440,75 @@ describe("changing an account's key", () => {
     });
 });
 
-describe("replies from a server that misbehaves", () => {
+describe("a server answering with something it made earlier", () => {
     const newOrder = (env) => submitRequest({
         env, url: "https://ca/new-order", method: "POST", body: "{}",
-        type: "order", parent: ACCT, key: "k1", directoryUrl: DIR,
+        type: "order", parent: ACCT, key: "k1", directoryUrl: DIR, creates: true,
     });
+
+    test("order reuse: newOrder answered with an order we hold replaces it in place, keeping what we know of it", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "cert1"});
+        const order = {status: "ready", finalize: `${ORDER}/finalize`, authorizations: [AUTHZ]};
+        stubFetch(env, {status: 201, body: JSON.stringify(order), headers: {Location: ORDER}});
+        const result = await newOrder(env);
+        expect(result).toMatchObject({ok: true, targetUrl: ORDER});
+        expect(env.objectStore.get(ORDER)).toMatchObject({type: "order", parent: ACCT, csrKey: "cert1", resource: order});
+        // Its authorization and challenge are still there, untouched.
+        expect(env.objectStore.get(AUTHZ)).toMatchObject({parent: ORDER, resource: {identifier: {value: "example.com"}}});
+        expect(env.objectStore.get(CHALL)).toMatchObject({parent: AUTHZ});
+        expect(Array.from(env.objectStore.list()).length).toBe(5);
+    });
+
+    test("authorization reuse: a new order naming an authorization we hold leaves it under the first order", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(AUTHZ), resource: {status: "valid", identifier: {type: "dns", value: "example.com"}}});
+        const order = {status: "ready", finalize: "https://ca/order/2/finalize", authorizations: [AUTHZ]};
+        stubFetch(env, {status: 201, body: JSON.stringify(order), headers: {Location: "https://ca/order/2"}});
+        expect((await newOrder(env)).ok).toBe(true);
+        expect(env.objectStore.get(AUTHZ)).toMatchObject({parent: ORDER, resource: {status: "valid"}});
+        // The new order still names it, and it can be reloaded from where it is.
+        expect(load(env, "https://ca/order/2").children()).toEqual([{url: AUTHZ, label: "authorization", type: "authorization"}]);
+        expect(load(env, AUTHZ).request("reload")).toMatchObject({url: AUTHZ, parent: ORDER, kid: ACCT, storeAt: AUTHZ});
+    });
+
+    test("challenge reuse: reloading a reused authorization refreshes the challenges it already has", async () => {
+        const env = await seededEnv();
+        const authz = {status: "valid", challenges: [{type: "http-01", url: CHALL, status: "valid", token: "tok123"}]};
+        stubFetch(env, {body: JSON.stringify(authz)});
+        expect((await sendRequestWithNonce(env, load(env, AUTHZ).request("reload"))).ok).toBe(true);
+        expect(env.objectStore.get(CHALL)).toMatchObject({parent: AUTHZ, resource: {status: "valid"}});
+    });
+
+    test("account lookup: newAccount answered with the account we hold for that key replaces it in place", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 200, body: '{"status":"valid","contact":["mailto:a@example.com"]}', headers: {Location: ACCT}});
+        const result = await sendRequestWithNonce(env, {...load(env, DIR).request("newAccount"), key: "k1"});
+        expect(result).toMatchObject({ok: true, targetUrl: ACCT});
+        expect(env.objectStore.get(ACCT)).toMatchObject({parent: DIR, key: "k1", resource: {contact: ["mailto:a@example.com"]}});
+        expect(env.objectStore.get(ORDER).parent).toBe(ACCT);
+    });
+
+    test("a pre-authorization answered with an authorization we hold under an order leaves it there", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 201, body: '{"status":"pending"}', headers: {Location: AUTHZ}});
+        const result = await submitRequest({
+            env, url: "https://ca/new-authz", method: "POST", body: "{}",
+            type: "authorization", parent: ACCT, key: "k1", directoryUrl: DIR, creates: true,
+        });
+        expect(result.ok).toBe(true);
+        expect(env.objectStore.get(AUTHZ)).toMatchObject({parent: ORDER, resource: {status: "pending"}});
+    });
+});
+
+describe("replies from a server that misbehaves", () => {
+    const newOrder = (env, parent = ACCT) => submitRequest({
+        env, url: "https://ca/new-order", method: "POST", body: "{}",
+        type: "order", parent, key: "k1", directoryUrl: DIR, creates: true,
+    });
+    const reload = (env, url, type, parent) => submitRequest(
+        {env, url, method: "POST", body: "{}", type, parent, key: "k1", directoryUrl: DIR});
+    const urls = (env) => Array.from(env.objectStore.list(), ([url]) => url);
 
     test("a Location naming an object of another type is not stored over it", async () => {
         const env = await seededEnv();
@@ -457,17 +521,141 @@ describe("replies from a server that misbehaves", () => {
         expect(new NoncePool(env, DIR).take()).toBe("next");
     });
 
-    test("a Location naming one of the reply's own ancestors is not stored", async () => {
+    test("a reply is not stored over one of its own ancestors", async () => {
         const env = await seededEnv();
         const outer = "https://ca/cert/1";
         env.objectStore.put({url: outer, type: "certificate", name: "", parent: ORDER, resource: {pem: "", chain: []}});
-        stubFetch(env, {body: "", headers: {Location: outer}});
+        stubFetch(env, {body: ""});
         const result = await submitRequest({
-            env, url: `${outer}/alt/1`, method: "POST", body: "{}", type: "certificate", parent: outer, directoryUrl: DIR,
+            env, url: `${outer}/alt/1`, storeAt: outer, method: "POST", body: "{}", type: "certificate", parent: outer,
+            directoryUrl: DIR,
         });
         expect(result.ok).toBe(false);
         expect(result.error).toContain("one of its own ancestors");
         expect(env.objectStore.get(outer).parent).toBe(ORDER);
+    });
+
+    test("a Location naming another account's object of the same type is not stored over it", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/acct/2", type: "account", name: "", parent: DIR, key: "k2", resource: {}});
+        stubFetch(env, {status: 201, body: '{"status":"pending"}', headers: {Location: ORDER}});
+        const result = await newOrder(env, "https://ca/acct/2");
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain(`already stored under ${ACCT}`);
+        expect(env.objectStore.get(ORDER)).toMatchObject({parent: ACCT, key: "k1"});
+    });
+
+    test("a Location naming another directory's account is not stored over it", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://b/dir", type: "directory", name: "", parent: "", resource: {}});
+        stubFetch(env, {status: 201, body: '{"status":"valid"}', headers: {Location: ACCT}});
+        const result = await submitRequest({
+            env, url: "https://b/new-acct", method: "POST", body: "{}",
+            type: "account", parent: "https://b/dir", key: "evil", directoryUrl: "https://b/dir", creates: true,
+        });
+        expect(result.ok).toBe(false);
+        expect(env.objectStore.get(ACCT)).toMatchObject({parent: DIR, key: "k1"});
+        expect(load(env, ORDER).directoryUrl).toBe(DIR);
+    });
+
+    test("a Location on a reply that creates nothing is ignored: the reply is the object that was asked about", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/order/9", type: "order", name: "", parent: ACCT, key: "k1", resource: {status: "valid"}});
+        stubFetch(env, {body: '{"status":"ready"}', headers: {Location: "https://ca/order/9"}});
+        const result = await reload(env, ORDER, "order", ACCT);
+        expect(result).toMatchObject({ok: true, targetUrl: ORDER});
+        expect(env.objectStore.get(ORDER).resource.status).toBe("ready");
+        expect(env.objectStore.get("https://ca/order/9").resource.status).toBe("valid");
+    });
+
+    test("a relative Location is resolved against the request, never stored as it is", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 201, body: '{"status":"pending"}', headers: {Location: "/order/7"}});
+        const result = await newOrder(env);
+        expect(result).toMatchObject({ok: true, targetUrl: "https://ca/order/7"});
+        expect(load(env, "https://ca/order/7").request("reload").url).toBe("https://ca/order/7");
+        expect(env.objectStore.get("/order/7")).toBeUndefined();
+    });
+
+    test("a created object with no Location, or one that isn't a URL, is not stored at the endpoint", async () => {
+        const env = await seededEnv();
+        for (const headers of [{}, {Location: "http://"}]) {
+            stubFetch(env, {status: 201, body: '{"status":"pending"}', headers});
+            const result = await newOrder(env);
+            expect(result.ok).toBe(false);
+            expect(result.error).toContain("Location");
+            expect(result.lastResponse.status).toBe(201);
+        }
+        expect(env.objectStore.get("https://ca/new-order")).toBeUndefined();
+    });
+
+    test("an error reply to a creation is just an error, with nothing said about its Location", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 400, body: "{}"});
+        const result = await newOrder(env);
+        expect(result.ok).toBe(false);
+        expect(result.error).toBeUndefined();
+    });
+
+    test("children that aren't http(s) URLs are not stored: empty, relative, other schemes, other JSON", async () => {
+        const env = await seededEnv();
+        const before = urls(env);
+        const order = {
+            status: "pending",
+            authorizations: ["", "/authz/5", "keys:", "key:k1", "javascript:alert(1)", null, 7, {a: 1}, ["x"]],
+            certificate: {x: 1},
+        };
+        stubFetch(env, {body: JSON.stringify(order)});
+        expect((await reload(env, ORDER, "order", ACCT)).ok).toBe(true);
+        expect(urls(env)).toEqual(before);
+        // Only strings are even offered as children; the page can still be drawn.
+        expect(load(env, ORDER).children().map((ch) => ch.url)).toEqual(["", "/authz/5", "keys:", "key:k1", "javascript:alert(1)"]);
+
+        stubFetch(env, {body: JSON.stringify({challenges: [null, 7, "x", {type: "http-01"}, {url: ""}, {url: 5}]})});
+        expect((await reload(env, AUTHZ, "authorization", ORDER)).ok).toBe(true);
+        expect(urls(env)).toEqual(before);
+        expect(load(env, AUTHZ).children()).toEqual([{url: "", label: "challenge", type: "challenge", resource: {url: ""}}]);
+    });
+
+    test("an orders list or Link header can't name such children either", async () => {
+        const env = await seededEnv();
+        const list = "https://ca/acct/1/orders";
+        const before = urls(env);
+        stubFetch(env, {body: '{"orders":["", "nope"]}', headers: {Link: '<>;rel="next", <mailto:x@example.com>;rel="next"'}});
+        expect((await reload(env, list, "orders", ACCT)).ok).toBe(true);
+        expect(urls(env)).toEqual([...before, list]);
+    });
+
+    test("a challenge an authorization carries doesn't replace one that belongs to another authorization", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({url: "https://ca/authz/2", type: "authorization", name: "", parent: ORDER, key: "k1", resource: {}});
+        stubFetch(env, {body: JSON.stringify({challenges: [{type: "http-01", url: CHALL, status: "valid"}]})});
+        expect((await reload(env, "https://ca/authz/2", "authorization", ORDER)).ok).toBe(true);
+        expect(env.objectStore.get(CHALL)).toMatchObject({parent: AUTHZ, resource: {status: "pending", token: "tok123"}});
+    });
+
+    test("fields of the wrong shape are shown as they are, not thrown on", async () => {
+        const env = await seededEnv();
+        const put = (url, resource) => env.objectStore.put({...env.objectStore.get(url), resource});
+        put(ORDER, {identifiers: [null, "x", {type: "dns", value: "a.test"}], authorizations: "nope"});
+        expect(load(env, ORDER).displayFields()).toEqual([["identifiers", 'null, "x", dns:a.test']]);
+        expect(load(env, ORDER).children()).toEqual([]);
+        put(AUTHZ, {identifier: "x", challenges: {}});
+        expect(load(env, AUTHZ).displayFields()).toEqual([["identifier", '"x"']]);
+        put(ACCT, {contact: [{}, null]});
+        expect(load(env, ACCT).displayFields()).toEqual([["contact", "[object Object], null"]]);
+        for (const url of [DIR, ACCT, ORDER, AUTHZ, CHALL]) {
+            for (const resource of ["text", 7, [1], true]) {
+                put(url, resource);
+                expect(() => [load(env, url).displayFields(), load(env, url).children()]).not.toThrow();
+            }
+        }
+    });
+
+    test("an order with no finalize URL says so", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ORDER), resource: null});
+        expect(() => load(env, ORDER).request("finalize")).toThrow("order has no finalize URL");
     });
 
     test("a success whose body can't be read is returned with the exchange, and nothing is stored", async () => {
@@ -530,6 +718,14 @@ describe("sendRequest", () => {
         expect(JSON.parse(/** @type {string} */ (calls[0].init.body)).payload).toBe("");
     });
 
+    test("checks the key before spending a nonce on it", async () => {
+        const env = await seededEnv();
+        env.keyStore.delete("k1");
+        new NoncePool(env, DIR).add("n1");
+        await expect(sendRequest(env, load(env, ORDER).request("reload"))).rejects.toThrow("no key named k1");
+        expect(new NoncePool(env, DIR).take()).toBe("n1");
+    });
+
     test("refuses to sign without a nonce rather than sending a request doomed to fail", async () => {
         const env = await seededEnv();
         await expect(sendRequest(env, load(env, ACCT).request("newOrder"))).rejects.toThrow(/no nonce/);
@@ -577,6 +773,12 @@ describe("AcmeOrder.normalizeCsr", () => {
         const chain = "-----BEGIN CERTIFICATE-----\nAAA+\n-----END CERTIFICATE-----\n"
             + "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
         expect(AcmeOrder.normalizeCsr(chain)).toBe("AAA-");
+    });
+
+    test("a PEM header too damaged to find leaves the text as typed, rather than throwing", () => {
+        for (const text of ["-----BEGIN", "-----BEGIN CERTIFICATE", "-----BEGINCERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"]) {
+            expect(AcmeOrder.normalizeCsr(` ${text}\n`)).toBe(text.replace(/\s+/g, ""));
+        }
     });
 
     test("PEM becomes unpadded base64url", () => {
@@ -657,6 +859,34 @@ describe("certificates", () => {
             ["window start", "2026-12-17T00:00:00Z"], ["window end", "2026-12-18T00:00:00Z"],
             ["explanationURL", "https://ca/why"], ["retry after", "21600"],
         ]);
+    });
+
+    test("Link headers: a rel may list several relation types, and a quoted comma doesn't start a new link", async () => {
+        expect(parseLinkHeaders([["link", '<https://x/c>; title="x, <y>"; rel=next, <https://x/d>;rel="up"']])).toEqual([
+            {url: "https://x/c", params: {title: "x, <y>", rel: "next"}},
+            {url: "https://x/d", params: {rel: "up"}},
+        ]);
+
+        const env = await seededEnv();
+        env.objectStore.put({
+            url: "https://ca/cert/9", type: "certificate", name: "", parent: ORDER, resource: {pem: "", chain: []},
+            lastResponse: {status: 200, statusText: "", body: "", contentType: null, headers: [
+                ["link", '<https://ca/cert/9/alt>;rel="alternate duplicate", </cert/9/alt2>;rel=ALTERNATE, <https://ca/dir>;rel="index"'],
+            ]},
+        });
+        // Relative targets are resolved against the certificate's own URL.
+        expect(/** @type {AcmeCertificate} */ (load(env, "https://ca/cert/9")).alternateLinks())
+            .toEqual(["https://ca/cert/9/alt", "https://ca/cert/9/alt2"]);
+    });
+
+    test("a body of unfinished certificates is read in one pass", () => {
+        const body = "-----BEGIN CERTIFICATE-----\n".repeat(200000);
+        const started = performance.now();
+        expect(AcmeCertificate.ingest(body).chain).toEqual([]);
+        // This took minutes when each BEGIN searched the rest of the body for an END.
+        expect(performance.now() - started).toBeLessThan(1000);
+        const leaf = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        expect(AcmeCertificate.ingest(`junk\n${leaf}\n${leaf}\n-----BEGIN CERTIFICATE-----\nBBBB`).chain).toEqual([leaf, leaf]);
     });
 
     test("Link headers: several per header, quoted or bare parameters, any header-name case", () => {

@@ -341,6 +341,23 @@ describe("submit", () => {
         expect(env.objectStore.get(ORDER).resource.status).toBe("processing");
     });
 
+    test("a request sent somewhere else by hand is stored as what that URL returned, not over the object", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ORDER, "finalize");
+        await c.setUrl("https://ca/order/1/other");
+        stubFetch(env, {body: '{"status":"processing"}'});
+        expect(await c.submit()).toMatchObject({stored: true, result: {targetUrl: "https://ca/order/1/other"}});
+        expect(env.objectStore.get(ORDER).resource.status).toBe("pending");
+    });
+
+    test("order reuse: newOrder answered with an order already held reopens that order", async () => {
+        const env = await seededEnv();
+        const c = await compose(env, ACCT, "newOrder");
+        stubFetch(env, {status: 201, body: '{"status":"ready"}', headers: {Location: ORDER}});
+        expect(await c.submit()).toMatchObject({stored: true, result: {targetUrl: ORDER}});
+        expect(env.objectStore.get(ORDER)).toMatchObject({parent: ACCT, key: "k1", resource: {status: "ready"}});
+    });
+
     test("a hand-edited signed JWS is what goes out", async () => {
         const env = await seededEnv();
         const c = await compose(env, ACCT, "newOrder");
