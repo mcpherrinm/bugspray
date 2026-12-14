@@ -106,6 +106,12 @@ describe("a certificate with something odd in it is still read", () => {
         expect(cert).toMatchObject({...whole, subject: "310730050603550403", issuer: "3105"});
     });
 
+    test("a Merkle Tree Certificate's issuer is its CA's trust anchor ID", () => {
+        // id-rdna-trustAnchorID (1.3.6.1.5.5.7.25.3) = RELATIVE-OID 32473.1
+        const issuer = seq(der(0x31, seq(der(0x06, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03]), der(0x0d, [0x81, 0xfd, 0x59, 0x01]))));
+        expect(parseCertificate(certificate({issuer}))).toMatchObject({...whole, issuer: "trustAnchorID=32473.1"});
+    });
+
     test("an extension that can't be read doesn't hide the ones that can", () => {
         const badSan = extension([0x55, 0x1d, 0x11], [0x30, 0x7f]);
         const badAki = extension([0x55, 0x1d, 0x23], [0x04]);

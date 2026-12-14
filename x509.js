@@ -68,15 +68,20 @@ function expectTag(der, tag, what) {
     return der;
 }
 
-/** Dotted-decimal form of an OBJECT IDENTIFIER's content. @param {Uint8Array} content */
-function decodeOid(content) {
+/**
+ * Dotted-decimal form of an OBJECT IDENTIFIER's content, or of a RELATIVE-OID's,
+ * whose first byte isn't two arcs packed into one.
+ * @param {Uint8Array} content
+ * @param {boolean} [relative]
+ */
+function decodeOid(content, relative = false) {
     /** @type {number[]} */
     const parts = [];
     let value = 0;
     for (const b of content) {
         value = value * 128 + (b & 0x7f);
         if (b & 0x80) continue;
-        if (parts.length === 0) {
+        if (parts.length === 0 && !relative) {
             const first = Math.min(Math.floor(value / 40), 2);
             parts.push(first, value - 40 * first);
         } else {
@@ -119,7 +124,19 @@ function decodeTime(der) {
 const ATTRIBUTE_NAMES = {
     '2.5.4.3': 'CN', '2.5.4.5': 'serialNumber', '2.5.4.6': 'C', '2.5.4.7': 'L', '2.5.4.8': 'ST',
     '2.5.4.10': 'O', '2.5.4.11': 'OU', '0.9.2342.19200300.100.1.25': 'DC', '1.2.840.113549.1.9.1': 'emailAddress',
+    // Merkle Tree Certificates: the issuer is the CA's trust anchor ID, a RELATIVE-OID.
+    '1.3.6.1.5.5.7.25.3': 'trustAnchorID',
 };
+
+/**
+ * An attribute's value as text: a string as it reads, an OBJECT IDENTIFIER or
+ * RELATIVE-OID (a trust anchor ID) in dotted decimal.
+ * @param {Der} der
+ */
+function decodeAttributeValue(der) {
+    if (der.tag === 0x06 || der.tag === 0x0d) return decodeOid(der.content, der.tag === 0x0d);
+    return decodeString(der);
+}
 
 /**
  * A Name as "C=US, O=Example, CN=example.com"; '' for an empty one, and its
@@ -131,7 +148,7 @@ function decodeName(name) {
         return childrenOf(name).flatMap((rdn) => childrenOf(rdn).map((attribute) => {
             const [type, value] = childrenOf(attribute);
             const oid = decodeOid(type.content);
-            return `${ATTRIBUTE_NAMES[oid] || oid}=${decodeString(value)}`;
+            return `${ATTRIBUTE_NAMES[oid] || oid}=${decodeAttributeValue(value)}`;
         })).join(', ');
     } catch {
         return hex(name.content);
