@@ -1,9 +1,9 @@
 import {test, expect, describe} from "bun:test";
 import {
     NoncePool, AcmeOrder, AcmeCertificate, AcmeChallenge, parseLinkHeaders,
-    signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor,
+    signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor, rekeyAccount,
 } from "./acme.js";
-import {jwkThumbprint} from "./keys.js";
+import {jwkThumbprint, generateKeyPair, publicJwk} from "./keys.js";
 import {
     DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url, PEBBLE_LEAF,
 } from "./testEnv.js";
@@ -296,6 +296,61 @@ describe("submitRequest", () => {
         stubFetch(env, {body: '{"status":"processing"}'});
         await submitRequest({env, url: ORDER, method: "POST", body: "{}", type: "order", parent: ACCT, directoryUrl: DIR});
         expect(env.objectStore.get(ORDER)).toMatchObject({resource: {status: "processing"}, csrKey: "cert1"});
+    });
+});
+
+describe("changing an account's key", () => {
+    async function envWithNewKey() {
+        const env = await seededEnv();
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, keyChange: "https://ca/key-change"}});
+        await env.keyStore.put("k2", await generateKeyPair(env.subtle, "ec-p384"));
+        return env;
+    }
+    const account = (env) => /** @type {import("./acme.js").AcmeAccount} */ (load(env, ACCT));
+    const jwkOf = async (env, name) => publicJwk(env.subtle, (await env.keyStore.get(name)).publicKey);
+
+    test("the inner JWS names the new key and the keyChange URL, and its payload the account and its current key", async () => {
+        const env = await envWithNewKey();
+        expect(await account(env).keyChangeInner("k2")).toEqual({
+            protected: {alg: "ES384", jwk: await jwkOf(env, "k2"), url: "https://ca/key-change"},
+            payload: {account: ACCT, oldKey: await jwkOf(env, "k1")},
+        });
+    });
+
+    test("the payload is that inner JWS, signed by the new key; the request is signed by the current one", async () => {
+        const env = await envWithNewKey();
+        const payload = /** @type {any} */ (await account(env).keyChangePayload("k2"));
+        expect(JSON.parse(unb64url(payload.protected))).toEqual((await account(env).keyChangeInner("k2")).protected);
+        expect(JSON.parse(unb64url(payload.payload))).toMatchObject({account: ACCT});
+        const {publicKey} = await env.keyStore.get("k2");
+        const verified = await env.subtle.verify(
+            {name: "ECDSA", hash: "SHA-384"}, publicKey,
+            Buffer.from(payload.signature, "base64url"),
+            new TextEncoder().encode(`${payload.protected}.${payload.payload}`));
+        expect(verified).toBe(true);
+
+        expect(account(env).request("keyChange")).toMatchObject(
+            {url: "https://ca/key-change", key: "k1", kid: ACCT, type: null});
+    });
+
+    test("needs both keys, and a directory that offers keyChange", async () => {
+        const env = await envWithNewKey();
+        await expect(account(env).keyChangeInner("nope")).rejects.toThrow("no key named nope");
+        env.keyStore.delete("k1");
+        await expect(account(env).keyChangeInner("k2")).rejects.toThrow("no key named k1");
+        await expect(account(await seededEnv()).keyChangeInner("k1")).rejects.toThrow("does not advertise keyChange");
+    });
+
+    test("once accepted, the account and everything under it sign with the new key; nothing else changes", async () => {
+        const env = await envWithNewKey();
+        env.objectStore.put({url: "https://ca/acct/2", type: "account", name: "", parent: DIR, key: "k1", resource: {}});
+        env.objectStore.put({...env.objectStore.get(ORDER), csrKey: "k1"});
+        rekeyAccount(env, ACCT, "k2");
+        for (const url of [ACCT, ORDER, AUTHZ, CHALL]) expect(env.objectStore.get(url).key).toBe("k2");
+        expect(env.objectStore.get("https://ca/acct/2").key).toBe("k1");
+        expect(env.objectStore.get(ORDER).csrKey).toBe("k1");
+        expect(load(env, CHALL).request("reload")).toMatchObject({key: "k2", kid: ACCT});
     });
 });
 

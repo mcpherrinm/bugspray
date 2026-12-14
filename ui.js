@@ -3,7 +3,7 @@ import {buildBrowserEnv} from "./browserEnv.js";
 import {
     NoncePool, fromStored, formatIdentifier,
     AcmeDirectory, AcmeOrder, AcmeChallenge, AcmeCertificate,
-    deleteObjectTree, objectTree,
+    deleteObjectTree, objectTree, signText, rekeyAccount,
 } from "./acme.js";
 import {Composer} from "./composer.js";
 import {buildCsrDer} from "./csr.js";
@@ -468,6 +468,8 @@ function renderNoncePage(url) {
  * @property {(kid: string) => void} setKid - set the Key ID; '' embeds the signing key's public JWK
  * @property {((name: string) => void) | null} onKeyChange - set by a form that mirrors the signing key
  * @property {((url: string) => void) | null} onStored - set by a form with something to record on the stored reply
+ * @property {(() => void) | null} onAccepted - set by a form with something to do once the server accepts the
+ *   request, whether or not its reply is stored
  */
 
 /**
@@ -481,6 +483,7 @@ const FORMS = {
     newOrder: newOrderForm,
     finalize: finalizeForm,
     revokeCert: revokeCertForm,
+    keyChange: keyChangeForm,
 };
 
 /**
@@ -672,6 +675,97 @@ function finalizeForm(f, order, ctx) {
         if (csrKeyName) store.put({...store.get(url), csrKey: csrKeyName});
     };
     return () => ({csr: AcmeOrder.normalizeCsr(csrInput.value)});
+}
+
+/**
+ * Change an account's key. RFC 8555 §7.3.5. The payload is itself a JWS, signed
+ * by the new key: its two halves are filled in for the key chosen here and can
+ * be edited, and whatever they read is signed with that key to make the payload.
+ * @type {FormBuilder}
+ */
+function keyChangeForm(f, obj, ctx) {
+    const account = /** @type {import("./acme.js").AcmeAccount} */ (obj);
+    const picker = keyPicker('new-account-key', 'key',
+        (name) => name === account.keyName ? `${name} (the current key)` : name);
+    const status = hintText('');
+    const innerProtected = textarea('short');
+    innerProtected.id = 'inner-protected';
+    const innerPayload = textarea('short');
+    innerPayload.id = 'inner-payload';
+
+    /** The inner JWS as it was last signed, and the key that signed it. */
+    let inner = null;
+    let innerKey = '';
+    // Each async step bumps this so a slow one can't overwrite a newer one.
+    let seq = 0;
+
+    /** Sign the two halves as they read now, and hand the composer its new payload. */
+    const sign = async () => {
+        const mine = ++seq;
+        const key = picker.value;
+        let signed = null;
+        status.innerText = '';
+        if (key !== '' && innerProtected.value !== '') {
+            try {
+                signed = JSON.parse(await signText({
+                    env, key, protectedText: innerProtected.value, payloadText: innerPayload.value,
+                }));
+            } catch (e) {
+                status.innerText = `Could not sign with ${key}: ${e.message || e}`;
+            }
+        }
+        if (mine !== seq) return;
+        inner = signed;
+        innerKey = key;
+        f.dispatchEvent(new Event('change'));
+    };
+
+    /** Fill both halves in for the chosen key. */
+    const fill = async () => {
+        const mine = ++seq;
+        let parts = null;
+        if (picker.value !== '') {
+            try {
+                parts = await account.keyChangeInner(picker.value);
+            } catch (e) {
+                status.innerText = `${e.message || e}`;
+            }
+        }
+        if (mine !== seq) return;
+        innerProtected.value = parts ? JSON.stringify(parts.protected, null, 2) : '';
+        innerPayload.value = parts ? JSON.stringify(parts.payload, null, 2) : '';
+        await sign();
+    };
+
+    const genBtn = button('Generate key', async () => {
+        genBtn.disabled = true;
+        try {
+            await picker.resolve();
+        } catch (e) {
+            status.innerText = `${e.message || e}`;
+        } finally {
+            genBtn.disabled = false;
+        }
+    });
+    picker.onChange = () => {
+        genBtn.hidden = picker.value !== '';
+        fill();
+    };
+    picker.row.appendChild(genBtn);
+    innerProtected.addEventListener('input', sign);
+    innerPayload.addEventListener('input', sign);
+
+    f.append(
+        formRow('New account key', picker.select, picker.row, status),
+        formRow('Inner protected header', innerProtected),
+        formRow('Inner payload', innerPayload));
+
+    // The server has switched keys, so our record of the account must too.
+    ctx.onAccepted = () => {
+        if (innerKey !== '') rekeyAccount(env, account.url, innerKey);
+    };
+    picker.onChange();
+    return () => inner ?? {};
 }
 
 /** CRLReason codes (RFC 5280 §5.3.1) a revocation request may carry. */
@@ -1042,7 +1136,7 @@ function renderRequester(cfg) {
     // ---- centre pane: the form only edits the payload ----
     const form = el('form');
     /** @type {FormCtx} */
-    const ctx = {setKey: () => {}, setKid: () => {}, onKeyChange: null, onStored: null};
+    const ctx = {setKey: () => {}, setKid: () => {}, onKeyChange: null, onStored: null, onAccepted: null};
     const getPayload = cfg.buildForm ? cfg.buildForm(form, ctx) : () => request.payload;
     if (cfg.buildForm) poker().replaceChildren(el('h1', {}, cfg.title), form);
 
@@ -1197,6 +1291,7 @@ function renderRequester(cfg) {
         try {
             const {result, stored, badNonceRetry} = await composer.submit(
                 {name: cfg.getName ? cfg.getName() : request.name});
+            if (result.ok) ctx.onAccepted?.();
             if (stored) {
                 ctx.onStored?.(result.targetUrl);
                 viewObject(result.targetUrl); // shows the stored exchange in the right-hand panel
