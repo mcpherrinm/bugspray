@@ -395,6 +395,7 @@ form {
 /* Icons for types */
 .directoryNav > .label::before { content: "📁 "; }
 .accountNav > .label::before { content: "👤 "; }
+.ordersNav > .label::before { content: "🗂️ "; }
 .orderNav > .label::before { content: "📋 "; }
 .authorizationNav > .label::before { content: "🔐 "; }
 .challengeNav > .label::before { content: "🎲 "; }

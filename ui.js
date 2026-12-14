@@ -64,7 +64,7 @@ let selected = null;
 function renderTree() {
     /** @type {import("./nav.js").TreeNode[]} */
     const nodes = Array.from(store.list(), ([url, o]) => ({
-        id: url, parent: o.parent, label: o.name || shortLabel(url), title: url,
+        id: url, parent: o.parent, label: o.name || TYPE_LABELS[o.type] || shortLabel(url), title: url,
         cls: `${o.type}Nav`, open: () => viewObject(url),
     }));
     // Keys live in the KeyStore and belong to no directory, so they get their own root.
@@ -80,6 +80,9 @@ function select(id) {
     selected = id;
     renderTree();
 }
+
+/** What to call the types whose URL says nothing useful: there is only one of each under its parent. */
+const TYPE_LABELS = {orders: 'Orders', renewalInfo: 'Renewal info'};
 
 /**
  * Unnamed objects are identified by URL; the last path segment is enough to
@@ -347,7 +350,7 @@ async function viewObject(/** @type {string} */ url) {
     }
 
     const obj = fromStored(stored, env);
-    const type = obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
+    const type = TYPE_LABELS[obj.type] || obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
     const head = pageHead(
         div('objHeader', el('h1', {}, obj.name ? `${obj.name} ${type}` : type), objUrl(url)),
         deleteButton('Delete', () => objectDeletePlan(url), () => deleteObjectAndLeave(url),

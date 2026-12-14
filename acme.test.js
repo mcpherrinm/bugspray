@@ -300,6 +300,60 @@ describe("submitRequest", () => {
     });
 });
 
+describe("an account's orders list", () => {
+    const LIST = "https://ca/acct/1/orders";
+    async function envWithList() {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ACCT), resource: {status: "valid", orders: LIST}});
+        return env;
+    }
+    const reloadList = (env, url = LIST, parent = ACCT) => submitRequest(
+        {env, url, method: "POST", body: "{}", type: "orders", parent, key: "k1", directoryUrl: DIR});
+
+    test("is a child of the account when the account names one", async () => {
+        expect(load(await seededEnv(), ACCT).children()).toEqual([]);
+        expect(load(await envWithList(), ACCT).children()).toEqual([{url: LIST, label: "orders", type: "orders"}]);
+    });
+
+    test("reloading the account files the list under it, to be fetched as the account", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: JSON.stringify({status: "valid", orders: LIST})});
+        await submitRequest({env, url: ACCT, method: "POST", body: "{}", type: "account", parent: DIR, key: "k1", directoryUrl: DIR});
+        expect(env.objectStore.get(LIST)).toMatchObject({type: "orders", parent: ACCT, key: "k1", resource: null});
+        expect(load(env, LIST).request("reload")).toMatchObject(
+            {url: LIST, authenticated: true, payload: "", kid: ACCT, key: "k1", type: "orders", parent: ACCT});
+    });
+
+    test("orders it names that we haven't seen are filed under the account; ones we have are left alone", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: JSON.stringify({orders: [ORDER, "https://ca/order/2"]})});
+        await reloadList(env);
+        expect(load(env, LIST).displayFields()).toEqual([["orders", "2"]]);
+        expect(env.objectStore.get("https://ca/order/2")).toMatchObject({type: "order", parent: ACCT, key: "k1", resource: null});
+        expect(env.objectStore.get(ORDER)).toMatchObject({parent: ACCT, resource: {status: "pending"}});
+        expect(load(env, "https://ca/order/2").accountUrl).toBe(ACCT);
+    });
+
+    test("a further page is filed under the page that links to it", async () => {
+        const env = await envWithList();
+        const next = `${LIST}?cursor=2`;
+        stubFetch(env, {body: '{"orders":[]}', headers: {Link: `<${DIR}>;rel="index", <${next}>;rel="next"`}});
+        await reloadList(env);
+        expect(env.objectStore.get(next)).toMatchObject({type: "orders", parent: LIST, resource: null});
+
+        stubFetch(env, {body: '{"orders":["https://ca/order/3"]}'});
+        await reloadList(env, next, LIST);
+        expect(env.objectStore.get("https://ca/order/3")).toMatchObject({type: "order", parent: ACCT});
+    });
+
+    test("a list that isn't a list of URLs names no orders", async () => {
+        const env = await envWithList();
+        stubFetch(env, {body: '{"orders":[{"not":"a url"}, 7]}'});
+        expect((await reloadList(env)).ok).toBe(true);
+        expect(load(env, LIST).children()).toEqual([]);
+    });
+});
+
 describe("external account binding", () => {
     const MAC_KEY = "zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W";
     const directory = (env) => /** @type {import("./acme.js").AcmeDirectory} */ (load(env, DIR));
