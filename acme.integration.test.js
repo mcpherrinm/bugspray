@@ -168,9 +168,20 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         // The certificate was filed under the order as a stub; fetch it.
         expect(env.objectStore.get(order.certificate)).toMatchObject({type: 'certificate', parent: orderUrl});
         expect((await call(order.certificate, 'reload')).ok).toBe(true);
-        const cert = fromStored(env.objectStore.get(order.certificate), env);
+        const cert = /** @type {import("./acme.js").AcmeCertificate} */ (fromStored(env.objectStore.get(order.certificate), env));
         expect(cert.resource.chain.length).toBeGreaterThan(0);
         expect(cert.methodEnabled('revokeCert')).toBe(true);
+
+        // Its renewal information was filed under it, at a URL the server recognises.
+        const [renewalInfo] = cert.children().filter((ch) => ch.type === 'renewalInfo');
+        expect(env.objectStore.get(renewalInfo.url)).toMatchObject({type: 'renewalInfo', parent: order.certificate, resource: null});
+        expect((await call(renewalInfo.url, 'reload')).ok).toBe(true);
+        expect(env.objectStore.get(renewalInfo.url).resource.suggestedWindow.start).toBeString();
+
+        // And a new order can say it replaces this certificate.
+        const replacement = await call(accountUrl, 'newOrder', {identifiers, replaces: cert.ariCertId});
+        expect(replacement.ok).toBe(true);
+        expect(replacement.resource.replaces).toBe(cert.ariCertId);
 
         // Revoke it as the account, and again to see the server noticed.
         expect((await call(order.certificate, 'revokeCert')).ok).toBe(true);

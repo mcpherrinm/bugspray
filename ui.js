@@ -573,6 +573,26 @@ function newAccountForm(f, obj, ctx) {
     });
 }
 
+/**
+ * The certificates stored under an account that a new order could replace:
+ * each one's ARI identifier, and a label to pick it by.
+ * @param {string} accountUrl
+ * @returns {Array<{id: string, label: string}>}
+ */
+function replaceableCertificates(accountUrl) {
+    /** @type {Map<string, string>} */
+    const byId = new Map();
+    for (const {object} of objectTree(env, accountUrl)) {
+        if (object.type !== 'certificate' || !object.resource) continue;
+        const cert = /** @type {AcmeCertificate} */ (fromStored(object, env));
+        const id = cert.ariCertId;
+        if (!id || byId.has(id)) continue;
+        const leaf = cert.leaf;
+        byId.set(id, `${leaf.names.map((n) => n.value).join(', ') || leaf.subject} (serial ${leaf.serialHex})`);
+    }
+    return Array.from(byId, ([id, label]) => ({id, label}));
+}
+
 /** New Order. RFC 8555 §7.4. @type {FormBuilder} */
 function newOrderForm(f, obj) {
     const profiles = Object.keys(obj.directory?.resource?.meta?.profiles || {});
@@ -584,6 +604,12 @@ function newOrderForm(f, obj) {
         const value = textInput('', '', 'example.com');
         return {elt: div('multi-fields', type, value), getValue: () => ({type: type.value, value: value.value})};
     });
+    // RFC 9773 §5: an order can say which certificate it renews, by that certificate's ARI identifier.
+    const replaceable = obj.directory?.resource?.renewalInfo ? replaceableCertificates(obj.accountUrl) : [];
+    const replaces = el('select', {id: 'replaces'},
+        option('', 'None'), ...replaceable.map(({id, label}) => option(id, label)));
+    if (replaceable.length > 0) f.appendChild(formRow('Replaces (optional)', replaces));
+
     const notBefore = el('input', {type: 'datetime-local', id: 'notBefore'});
     const notAfter = el('input', {type: 'datetime-local', id: 'notAfter'});
     f.append(identifiers.elt, formRow('Not Before (optional)', notBefore), formRow('Not After (optional)', notAfter));
@@ -592,6 +618,7 @@ function newOrderForm(f, obj) {
     return () => ({
         identifiers: identifiers.values(),
         profile: profile.value || undefined,
+        replaces: replaces.value || undefined,
         notBefore: isoTime(notBefore),
         notAfter: isoTime(notAfter),
     });

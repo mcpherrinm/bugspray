@@ -4,7 +4,9 @@ import {
     signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor,
 } from "./acme.js";
 import {jwkThumbprint} from "./keys.js";
-import {DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url} from "./testEnv.js";
+import {
+    DIR, ACCT, ORDER, AUTHZ, CHALL, fakeEnv, seededEnv, load, stubFetch, unb64url, PEBBLE_LEAF,
+} from "./testEnv.js";
 
 /** `sendRequest` with a nonce put in the pool for it. */
 function sendRequestWithNonce(env, request, payload) {
@@ -445,6 +447,75 @@ describe("AcmeOrder.normalizeCsr", () => {
 describe("certificates", () => {
     test("a body with no certificates in it is an empty chain", () => {
         expect(AcmeCertificate.ingest("garbage").chain).toEqual([]);
+    });
+
+    const CERT = "https://ca/cert/1";
+    const ARI = "https://ca/renewal-info";
+    const CERT_ID = "1qKHVfFjdJvRYbTF_9CVV2KHroQ.a8wq7EtmdYI";
+
+    /** A seeded Env whose order has a real certificate, and whose directory may offer renewal information. */
+    async function envWithCertificate({renewalInfo = ARI, leaf = PEBBLE_LEAF} = {}) {
+        const env = await seededEnv();
+        const dir = env.objectStore.get(DIR);
+        env.objectStore.put({...dir, resource: {...dir.resource, renewalInfo}});
+        env.objectStore.put({
+            url: CERT, type: "certificate", name: "", parent: ORDER, key: "k1", resource: AcmeCertificate.ingest(leaf),
+        });
+        return env;
+    }
+    const cert = (env) => /** @type {AcmeCertificate} */ (load(env, CERT));
+
+    test("a certificate shows what its leaf is for", async () => {
+        const fields = Object.fromEntries(cert(await envWithCertificate()).displayFields());
+        expect(fields).toMatchObject({
+            names: "dns:fixture.example.test, dns:*.fixture.example.test",
+            issuer: "CN=Pebble Intermediate CA 61a2dc",
+            serial: "6bcc2aec4b667582",
+            notBefore: "2026-12-14T02:19:13Z",
+            notAfter: "2026-12-20T02:19:12Z",
+            "chain length": "1",
+        });
+    });
+
+    test("its renewal information is a child, at the directory's renewalInfo URL plus its ARI identifier", async () => {
+        const env = await envWithCertificate();
+        expect(cert(env).ariCertId).toBe(CERT_ID);
+        expect(cert(env).children()).toEqual([{url: `${ARI}/${CERT_ID}`, label: "renewalInfo", type: "renewalInfo"}]);
+        // A trailing slash on the directory's URL doesn't double up.
+        expect(cert(await envWithCertificate({renewalInfo: `${ARI}/`})).renewalInfoUrl).toBe(`${ARI}/${CERT_ID}`);
+        // No renewalInfo in the directory, no child.
+        expect(cert(await envWithCertificate({renewalInfo: null})).children()).toEqual([]);
+    });
+
+    test("a certificate that can't be read is still shown, with nothing claimed about it", async () => {
+        const garbage = "-----BEGIN CERTIFICATE-----\nMIIA\n-----END CERTIFICATE-----";
+        const c = cert(await envWithCertificate({leaf: garbage}));
+        expect(c.leaf).toBeNull();
+        expect(c.ariCertId).toBeNull();
+        expect(c.displayFields()).toEqual([["chain length", "1"]]);
+        expect(c.children()).toEqual([]);
+    });
+
+    test("fetching a certificate files its renewal information under it, to be fetched with a plain GET", async () => {
+        const env = await envWithCertificate();
+        stubFetch(env, {body: PEBBLE_LEAF});
+        await submitRequest({env, url: CERT, method: "POST", body: "{}", type: "certificate", parent: ORDER, key: "k1", directoryUrl: DIR});
+        const url = `${ARI}/${CERT_ID}`;
+        expect(env.objectStore.get(url)).toMatchObject({type: "renewalInfo", parent: CERT, resource: null});
+        expect(load(env, url).request("reload")).toMatchObject({
+            url, authenticated: false, method: "GET", payload: "", type: "renewalInfo", parent: CERT, directoryUrl: DIR,
+        });
+
+        const calls = stubFetch(env, {
+            body: '{"suggestedWindow":{"start":"2026-12-17T00:00:00Z","end":"2026-12-18T00:00:00Z"},"explanationURL":"https://ca/why"}',
+            headers: {"Retry-After": "21600"},
+        });
+        expect((await sendRequest(env, load(env, url).request("reload"))).ok).toBe(true);
+        expect(calls[0].init).toMatchObject({method: "GET", headers: {}});
+        expect(load(env, url).displayFields()).toEqual([
+            ["window start", "2026-12-17T00:00:00Z"], ["window end", "2026-12-18T00:00:00Z"],
+            ["explanationURL", "https://ca/why"], ["retry after", "21600"],
+        ]);
     });
 
     test("Link headers: several per header, quoted or bare parameters, any header-name case", () => {
