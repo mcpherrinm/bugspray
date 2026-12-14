@@ -3,7 +3,9 @@
 //
 // csr.js writes DER; this is the reader. It checks no signatures and trusts
 // nothing: it only reports what the bytes say, and throws on bytes that aren't
-// a certificate.
+// a certificate. A certificate with one odd field is still a certificate: a
+// name, time or extension it can't decode is shown raw or left out, so the
+// serial and key identifier that name the certificate to the server survive.
 
 import {b64url} from "./encoding.js";
 
@@ -51,6 +53,15 @@ function childrenOf(parent) {
     return out;
 }
 
+/** What `read` returns, or `otherwise` if it throws. @template T @param {() => T} read @param {T} otherwise @returns {T} */
+function softly(read, otherwise) {
+    try {
+        return read();
+    } catch {
+        return otherwise;
+    }
+}
+
 /** @param {Der} der @param {number} tag @param {string} what */
 function expectTag(der, tag, what) {
     if (!der || der.tag !== tag) throw new Error(`not a certificate: expected ${what}`);
@@ -86,13 +97,19 @@ function decodeString(der) {
     return new TextDecoder(der.tag === 0x1e ? 'utf-16be' : 'utf-8').decode(der.content);
 }
 
-/** UTCTime or GeneralizedTime, as an ISO 8601 string. @param {Der} der */
+/**
+ * UTCTime or GeneralizedTime, as an ISO 8601 string. One written some other
+ * way than RFC 5280 allows (no seconds, a fraction, an offset) is given as it
+ * is written; a missing one is ''.
+ * @param {Der | undefined} der
+ */
 function decodeTime(der) {
+    if (!der) return '';
     const text = new TextDecoder().decode(der.content);
     const m = der.tag === 0x17
         ? text.match(/^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/)
-        : text.match(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/);
-    if (!m) throw new Error(`unsupported time: ${text}`);
+        : der.tag === 0x18 ? text.match(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/) : null;
+    if (!m) return text;
     // RFC 5280 §4.1.2.5.1: two-digit years below 50 are 20YY.
     const year = der.tag === 0x17 ? (Number(m[1]) < 50 ? 2000 : 1900) + Number(m[1]) : Number(m[1]);
     return `${year}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
@@ -104,13 +121,21 @@ const ATTRIBUTE_NAMES = {
     '2.5.4.10': 'O', '2.5.4.11': 'OU', '0.9.2342.19200300.100.1.25': 'DC', '1.2.840.113549.1.9.1': 'emailAddress',
 };
 
-/** A Name as "C=US, O=Example, CN=example.com"; '' for an empty one. @param {Der} name */
+/**
+ * A Name as "C=US, O=Example, CN=example.com"; '' for an empty one, and its
+ * bytes in hex for one that isn't put together as a Name should be.
+ * @param {Der} name
+ */
 function decodeName(name) {
-    return childrenOf(name).flatMap((rdn) => childrenOf(rdn).map((attribute) => {
-        const [type, value] = childrenOf(attribute);
-        const oid = decodeOid(type.content);
-        return `${ATTRIBUTE_NAMES[oid] || oid}=${decodeString(value)}`;
-    })).join(', ');
+    try {
+        return childrenOf(name).flatMap((rdn) => childrenOf(rdn).map((attribute) => {
+            const [type, value] = childrenOf(attribute);
+            const oid = decodeOid(type.content);
+            return `${ATTRIBUTE_NAMES[oid] || oid}=${decodeString(value)}`;
+        })).join(', ');
+    } catch {
+        return hex(name.content);
+    }
 }
 
 /** @param {Uint8Array} bytes */
@@ -181,18 +206,21 @@ export function parseCertificate(der) {
 
     // extensions are [3] EXPLICIT SEQUENCE OF Extension, after the public key and any unique IDs.
     const extensions = tbs.slice(i).find((field) => field.tag === 0xa3);
-    for (const extension of extensions ? childrenOf(readDer(extensions.content)) : []) {
-        // Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
-        const fields = childrenOf(extension);
-        const oid = decodeOid(fields[0].content);
-        const value = fields[fields.length - 1];
-        if (oid === '2.5.29.17') {
-            out.names = decodeSubjectAltName(value);
-        } else if (oid === '2.5.29.35') {
-            // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, … }
-            const keyIdentifier = childrenOf(readDer(value.content)).find((field) => field.tag === 0x80);
-            out.authorityKeyIdentifier = keyIdentifier ? keyIdentifier.content : null;
-        }
+    for (const extension of extensions ? softly(() => childrenOf(readDer(extensions.content)), []) : []) {
+        // One extension we can't read doesn't hide the others.
+        softly(() => {
+            // Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+            const fields = childrenOf(extension);
+            const oid = decodeOid(fields[0].content);
+            const value = fields[fields.length - 1];
+            if (oid === '2.5.29.17') {
+                out.names = decodeSubjectAltName(value);
+            } else if (oid === '2.5.29.35') {
+                // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, … }
+                const keyIdentifier = childrenOf(readDer(value.content)).find((field) => field.tag === 0x80);
+                out.authorityKeyIdentifier = keyIdentifier ? keyIdentifier.content : null;
+            }
+        }, undefined);
     }
     return out;
 }

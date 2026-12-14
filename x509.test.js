@@ -50,6 +50,78 @@ describe("parseCertificate", () => {
     });
 });
 
+/** A DER element. @param {number} tag @param {...(Uint8Array | number[] | string)} parts */
+function der(tag, ...parts) {
+    const content = Buffer.concat(parts.map((part) => typeof part === "string" ? Buffer.from(part) : Buffer.from(part)));
+    const length = content.length < 0x80 ? [content.length] : [0x82, content.length >> 8, content.length & 0xff];
+    return new Uint8Array([tag, ...length, ...content]);
+}
+const seq = (...parts) => der(0x30, ...parts);
+const name = (cn) => seq(der(0x31, seq(der(0x06, [0x55, 0x04, 0x03]), der(0x0c, cn))));
+const extension = (oid, value) => seq(der(0x06, oid), der(0x04, value));
+const AKI = extension([0x55, 0x1d, 0x23], seq(der(0x80, [0xaa, 0xbb])));
+const SAN = extension([0x55, 0x1d, 0x11], seq(der(0x82, "a.example")));
+
+/**
+ * A certificate's worth of structure (no real key or signature: nothing here checks them).
+ * @param {{version?: Uint8Array | null, issuer?: Uint8Array, validity?: Uint8Array, subject?: Uint8Array, extensions?: Uint8Array[] | null}} [parts]
+ */
+function certificate({
+    version = der(0xa0, der(0x02, [2])), issuer = name("issuer"), subject = name("subject"),
+    validity = seq(der(0x17, "260102030405Z"), der(0x18, "20500102030405Z")), extensions = [SAN, AKI],
+} = {}) {
+    return seq(seq(
+        ...(version ? [version] : []), der(0x02, [0x01, 0x02]), seq(), issuer, validity, subject, seq(),
+        ...(extensions ? [der(0xa3, seq(...extensions))] : []),
+    ), seq(), der(0x03, [0]));
+}
+
+describe("a certificate with something odd in it is still read", () => {
+    const whole = {
+        serialHex: "0102", issuer: "CN=issuer", subject: "CN=subject",
+        notBefore: "2026-01-02T03:04:05Z", notAfter: "2050-01-02T03:04:05Z",
+        names: [{type: "dns", value: "a.example"}], authorityKeyIdentifier: new Uint8Array([0xaa, 0xbb]),
+    };
+
+    test("the test's own certificate reads in full, GeneralizedTime included", () => {
+        expect(parseCertificate(certificate())).toMatchObject(whole);
+        expect(ariCertId(parseCertificate(certificate()))).toBe("qrs.AQI");
+    });
+
+    test("version 1: no version field and no extensions", () => {
+        expect(parseCertificate(certificate({version: null, extensions: null})))
+            .toMatchObject({...whole, names: [], authorityKeyIdentifier: null});
+    });
+
+    test("a time not written as RFC 5280 says is shown as written", () => {
+        const validity = seq(der(0x17, "2601020304Z"), der(0x18, "20500102030405.5+0100"));
+        expect(parseCertificate(certificate({validity})))
+            .toMatchObject({...whole, notBefore: "2601020304Z", notAfter: "20500102030405.5+0100"});
+        expect(parseCertificate(certificate({validity: seq(der(0x0c, "soon"))})))
+            .toMatchObject({...whole, notBefore: "soon", notAfter: ""});
+    });
+
+    test("a name that isn't built as a Name is shown in hex", () => {
+        const cert = parseCertificate(certificate({subject: seq(der(0x31, seq(der(0x06, [0x55, 0x04, 0x03])))), issuer: seq([0x31, 0x05])}));
+        expect(cert).toMatchObject({...whole, subject: "310730050603550403", issuer: "3105"});
+    });
+
+    test("an extension that can't be read doesn't hide the ones that can", () => {
+        const badSan = extension([0x55, 0x1d, 0x11], [0x30, 0x7f]);
+        const badAki = extension([0x55, 0x1d, 0x23], [0x04]);
+        expect(parseCertificate(certificate({extensions: [badSan, seq(), AKI]}))).toMatchObject({...whole, names: []});
+        expect(parseCertificate(certificate({extensions: [badAki, SAN]}))).toMatchObject({...whole, authorityKeyIdentifier: null});
+        // Nor does an extensions field that isn't a list at all.
+        const tbsWithJunk = parseCertificate(seq(seq(der(0x02, [7]), seq(), name("i"), seq(), name("s"), seq(), der(0xa3, [0xff])), seq()));
+        expect(tbsWithJunk).toMatchObject({serialHex: "07", issuer: "CN=i", subject: "CN=s", notBefore: "", names: []});
+    });
+
+    test("what makes it a certificate at all is still required", () => {
+        expect(() => parseCertificate(seq(seq(der(0x04, [1]))))).toThrow("expected a serial number");
+        expect(() => parseCertificate(seq(seq(der(0x02, [1]), seq(), der(0x04, [1]))))).toThrow("expected an issuer");
+    });
+});
+
 describe("ariCertId", () => {
     test("is the authority key identifier and the serial, each base64url, joined by a dot", () => {
         const id = ariCertId(parseCertificate(pemToDer(PEBBLE_LEAF)));
