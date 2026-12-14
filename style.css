@@ -491,6 +491,12 @@ form {
     word-break: break-all;
 }
 
+.tosUrl {
+    min-width: 0;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
 dl.fields {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
