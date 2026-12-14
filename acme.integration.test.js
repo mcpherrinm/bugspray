@@ -190,6 +190,18 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
         expect(again.lastResponse.body).toContain('alreadyRevoked');
     }, 60000);
 
+    test("the account's orders list names an order just placed", async () => {
+        const account = fromStored(env.objectStore.get(accountUrl), env);
+        const [list] = account.children().filter((ch) => ch.type === 'orders');
+        expect(env.objectStore.get(list.url)).toMatchObject({type: 'orders', parent: accountUrl, resource: null});
+
+        const placed = await call(accountUrl, 'newOrder', {identifiers: [{type: 'dns', value: `listed-${Date.now()}.test`}]});
+        expect((await call(list.url, 'reload')).ok).toBe(true);
+        expect(env.objectStore.get(list.url).resource.orders).toContain(placed.targetUrl);
+        // It was already filed under the account, and still is.
+        expect(env.objectStore.get(placed.targetUrl).parent).toBe(accountUrl);
+    }, 30000);
+
     test("an account changes its key, and the old key stops working", async () => {
         await env.keyStore.put('second-key', await generateKeyPair(env.subtle, 'ec-p384'));
         const account = /** @type {import("./acme.js").AcmeAccount} */ (fromStored(env.objectStore.get(accountUrl), env));

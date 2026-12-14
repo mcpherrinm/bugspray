@@ -296,7 +296,7 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
             // and never when the URL the reply gives it belongs to something else.
             if (existing && (child.resource === undefined || existing.type !== child.type)) continue;
             env.objectStore.put({
-                url: child.url, type: child.type, name: '', parent: targetUrl, key,
+                url: child.url, type: child.type, name: '', parent: child.parent ?? targetUrl, key,
                 ...existing, resource: child.resource ?? null,
             });
         }
@@ -342,6 +342,7 @@ export async function sendRequest(env, request, payload = request.payload) {
  * @property {string} label
  * @property {string} type - storage type of the child
  * @property {any} [resource] - the child itself, when the parent's reply embeds it
+ * @property {string} [parent] - where a new stub goes in the tree, if not under the object naming it
  */
 
 /** @typedef {Array<[string, string]>} Fields */
@@ -510,9 +511,15 @@ export class AcmeDirectory extends AcmeObject {
 export class AcmeAccount extends AcmeObject {
     displayFields() {
         const r = this.resource;
-        const out = fields(r, ['status', 'termsOfServiceAgreed', 'orders']);
+        const out = fields(r, ['status', 'termsOfServiceAgreed']);
         if (Array.isArray(r?.contact)) out.push(['contact', r.contact.join(', ')]);
         return out;
+    }
+
+    /** The list of the account's orders, if the server keeps one (RFC 8555 §7.1.2.1). */
+    children() {
+        const orders = this.resource?.orders;
+        return typeof orders === 'string' ? [{url: orders, label: 'orders', type: 'orders'}] : [];
     }
 
     /** Directory operations, made as this account, then what can be done to the account itself. */
@@ -583,6 +590,34 @@ export function rekeyAccount(env, accountUrl, newKeyName) {
     const oldKeyName = env.objectStore.get(accountUrl)?.key;
     for (const {object} of objectTree(env, accountUrl)) {
         if (object.key === oldKeyName) env.objectStore.put({...object, key: newKeyName});
+    }
+}
+
+/**
+ * An account's list of orders (RFC 8555 §7.1.2.1): order URLs, possibly
+ * continued on another page named by a Link: rel="next" header.
+ */
+export class AcmeOrderList extends AcmeObject {
+    /** @returns {Fields} */
+    displayFields() {
+        const orders = this.resource?.orders;
+        return Array.isArray(orders) ? [['orders', String(orders.length)]] : [];
+    }
+
+    /**
+     * The orders belong to the account, so that is where ones we haven't seen
+     * are filed, beside those made here with newOrder. A further page is filed
+     * under this one.
+     */
+    children() {
+        const orders = this.resource?.orders;
+        /** @type {ChildRef[]} */
+        const out = (Array.isArray(orders) ? orders : []).filter((url) => typeof url === 'string')
+            .map((url) => ({url, label: 'order', type: 'order', parent: this.accountUrl ?? undefined}));
+        for (const link of parseLinkHeaders(this.stored.lastResponse?.headers || [])) {
+            if (link.params.rel === 'next') out.push({url: link.url, label: 'next page', type: 'orders'});
+        }
+        return out;
     }
 }
 
@@ -912,6 +947,7 @@ export class AcmeRenewalInfo extends AcmeObject {
 const TYPE_REGISTRY = {
     directory: AcmeDirectory,
     account: AcmeAccount,
+    orders: AcmeOrderList,
     order: AcmeOrder,
     authorization: AcmeAuthorization,
     challenge: AcmeChallenge,

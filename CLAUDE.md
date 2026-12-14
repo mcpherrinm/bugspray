@@ -62,7 +62,7 @@ Keys are named entries in the `KeyStore`, independent of any directory or accoun
 
 ### Object tree and `parent`
 
-Directory → Account → Order → Authorization → Challenge, with Certificate hanging off Order. The `parent` field in every `StoredObject` is what drives both the treeview and the `directoryUrl` / `accountUrl` walks in `AcmeObject` (`findAncestor`). If you add a resource type, have its parent list it in `children()` and give its `request()` the right `parent`, or the item ends up at the root and `nav.js` logs a warning.
+Directory → Account → Order → Authorization → Challenge, with Certificate hanging off Order, renewal information off Certificate, and the account's orders list (`AcmeOrderList`, type `orders`) off Account. A child normally goes under the object that names it; a `ChildRef` can say otherwise with `parent`, which is how orders named by the orders list are filed under the account, beside the ones made with newOrder. The `parent` field in every `StoredObject` is what drives both the treeview and the `directoryUrl` / `accountUrl` walks in `AcmeObject` (`findAncestor`). If you add a resource type, have its parent list it in `children()` and give its `request()` the right `parent`, or the item ends up at the root and `nav.js` logs a warning.
 
 ### Deleting
 
