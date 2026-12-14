@@ -515,6 +515,20 @@ function newDirectory() {
     });
 }
 
+/**
+ * The directory's termsOfService exactly as the server gave it. It is only a
+ * link when it is an https:// URL: anything else (javascript:, data:, http:)
+ * is shown but can't be followed from here.
+ * @param {any} value
+ */
+function termsOfService(value) {
+    if (value === undefined) return '';
+    const raw = typeof value === 'string' ? value : JSON.stringify(value);
+    const https = typeof value === 'string' && /^https:\/\//i.test(value);
+    return el('pre', {className: 'tosUrl'},
+        https ? el('a', {href: value, target: '_blank', rel: 'noopener noreferrer'}, raw) : raw);
+}
+
 /** New Account. RFC 8555 §7.3. @type {FormBuilder} */
 function newAccountForm(f, obj, ctx) {
     const meta = obj.directory?.resource?.meta || {};
@@ -542,8 +556,7 @@ function newAccountForm(f, obj, ctx) {
         const elt = textInput('', '', 'mailto:admin@example.com');
         return {elt, getValue: () => elt.value};
     });
-    const tos = checkbox('tosAgreed', 'Agree to Terms of Service',
-        meta.termsOfService ? el('a', {href: meta.termsOfService, target: '_blank'}, 'Terms of Service') : '');
+    const tos = checkbox('tosAgreed', 'Agree to Terms of Service', termsOfService(meta.termsOfService));
     const existing = checkbox('onlyReturnExisting', 'Only return existing', 'Look up the account for this key');
 
     f.append(formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row);
@@ -1251,7 +1264,8 @@ function renderRequester(cfg) {
             // Nothing was stored, so stay here with the response, ready to go again.
             renderTree();
             if (store.get(selected)?.type === 'nonces') renderNoncePage(selected);
-            respPane.replaceChildren(...responseView(result.lastResponse));
+            respPane.replaceChildren(
+                ...(result.error ? [errorText(result.error)] : []), ...responseView(result.lastResponse));
             await pickNonce();
             if (!result.ok && auth && autoNonce && nonceInput.value !== '' && isBadNonce(result.lastResponse)) {
                 notice.innerText = 'The server rejected the nonce (badNonce). A fresh one is filled in: submit again.';

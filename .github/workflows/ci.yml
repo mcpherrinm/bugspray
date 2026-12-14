@@ -11,7 +11,7 @@ jobs:
 
     services:
       pebble:
-        image: ghcr.io/letsencrypt/pebble:latest
+        image: ghcr.io/letsencrypt/pebble:2.10.3
         ports:
           - 14000:14000
           - 15000:15000

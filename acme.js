@@ -90,8 +90,35 @@ export class NoncePool {
  * @returns {string | null}
  */
 export function findAncestor(store, url, type) {
-    for (let cur = store.get(url); cur; cur = store.get(cur.parent)) {
+    // Stored state is whatever servers have told us, so don't trust it to be a tree.
+    const seen = new Set();
+    for (let cur = store.get(url); cur && !seen.has(cur.url); cur = store.get(cur.parent)) {
         if (cur.type === type) return cur.url;
+        seen.add(cur.url);
+    }
+    return null;
+}
+
+/**
+ * Why a reply of `type` can't be stored at `url` under `parent`, or null if it
+ * can. The URL comes from the server (its Location header), so it may name
+ * something we already hold: storing over an object of another type, or over
+ * one of the new object's own ancestors, would corrupt the tree.
+ * @param {ObjectStore} store
+ * @param {string} url
+ * @param {string} type
+ * @param {string} parent
+ * @returns {string | null}
+ */
+function placementError(store, url, type, parent) {
+    const existing = store.get(url);
+    if (existing && existing.type !== type) {
+        return `not stored: the reply (type ${type}) is at ${url}, which is already stored with type ${existing.type}`;
+    }
+    const seen = new Set();
+    for (let cur = parent; cur && !seen.has(cur); cur = store.get(cur)?.parent) {
+        if (cur === url) return `not stored: the reply (type ${type}) is at ${url}, which is one of its own ancestors`;
+        seen.add(cur);
     }
     return null;
 }
@@ -201,7 +228,8 @@ export async function signText({env, key, protectedText, payloadText}) {
 
 /**
  * @typedef {Object} SubmitResult
- * @property {boolean} ok
+ * @property {boolean} ok - the server accepted the request and, if there was a reply to store, it was stored
+ * @property {string} [error] - why a reply the server sent with a success status was not stored
  * @property {string} targetUrl - where the reply was (or would have been) stored: its Location, else the request URL
  * @property {any} resource
  * @property {import("./storage.js").HttpRequestRecord} lastRequest
@@ -212,7 +240,9 @@ export async function signText({env, key, protectedText, payloadText}) {
  * Send one HTTP request, signed or not: capture the exchange, harvest any
  * Replay-Nonce, and on success store the reply (parsed by its type's `ingest`)
  * along with each child it names (a stub, unless the reply embeds the child).
- * Every request goes through here.
+ * A successful reply that can't be stored (its body doesn't parse, or its
+ * Location collides with another object) is returned with `error` set, so the
+ * exchange can still be shown. Every request goes through here.
  * @param {SubmitOpts} opts
  * @returns {Promise<SubmitResult>}
  */
@@ -235,8 +265,19 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
 
     const targetUrl = response.headers.get('Location') || url;
     let resource = null;
+    /** @type {string | undefined} */
+    let error;
     if (response.ok && type) {
-        resource = classFor(type).ingest(text);
+        error = placementError(env.objectStore, targetUrl, type, parent) ?? undefined;
+        if (!error) {
+            try {
+                resource = classFor(type).ingest(text);
+            } catch (e) {
+                error = `not stored: the reply could not be read as type ${type}: ${e.message || e}`;
+            }
+        }
+    }
+    if (response.ok && type && !error) {
         // `csrKey` (which key signed this order's CSR) isn't part of any
         // response, so carry it over from the object being replaced.
         const csrKey = env.objectStore.get(targetUrl)?.csrKey;
@@ -248,8 +289,9 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
         env.objectStore.put(stored);
         for (const child of fromStored(stored, env).children()) {
             const existing = env.objectStore.get(child.url);
-            // A child we hold is only touched when the reply carries a newer copy of it.
-            if (existing && child.resource === undefined) continue;
+            // A child we hold is only touched when the reply carries a newer copy of it,
+            // and never when the URL the reply gives it belongs to something else.
+            if (existing && (child.resource === undefined || existing.type !== child.type)) continue;
             env.objectStore.put({
                 url: child.url, type: child.type, name: '', parent: targetUrl, key,
                 ...existing, resource: child.resource ?? null,
@@ -257,7 +299,7 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
         }
     }
 
-    return {ok: response.ok, targetUrl, resource, lastRequest, lastResponse};
+    return {ok: response.ok && !error, targetUrl, resource, lastRequest, lastResponse, ...(error ? {error} : {})};
 }
 
 /** Headers for a body of signed JWS. */

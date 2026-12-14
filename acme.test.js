@@ -1,7 +1,7 @@
 import {test, expect, describe} from "bun:test";
 import {
     NoncePool, AcmeOrder, AcmeCertificate, AcmeChallenge, fromStored, parseLinkHeaders,
-    signText, submitRequest, sendRequest, deleteObjectTree, objectTree,
+    signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor,
 } from "./acme.js";
 import {generateKeyPair, jwkThumbprint} from "./keys.js";
 
@@ -297,6 +297,64 @@ describe("submitRequest", () => {
         stubFetch(env, {body: '{"status":"processing"}'});
         await submitRequest({env, url: ORDER, method: "POST", body: "{}", type: "order", parent: ACCT, directoryUrl: DIR});
         expect(env.objectStore.get(ORDER)).toMatchObject({resource: {status: "processing"}, csrKey: "cert1"});
+    });
+});
+
+describe("replies from a server that misbehaves", () => {
+    const newOrder = (env) => submitRequest({
+        env, url: "https://ca/new-order", method: "POST", body: "{}",
+        type: "order", parent: ACCT, key: "k1", directoryUrl: DIR,
+    });
+
+    test("a Location naming an object of another type is not stored over it", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 201, body: '{"status":"pending"}', headers: {Location: ACCT, "Replay-Nonce": "next"}});
+        const result = await newOrder(env);
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("already stored with type account");
+        expect(result.lastResponse.status).toBe(201);
+        expect(env.objectStore.get(ACCT)).toMatchObject({type: "account", parent: DIR, resource: {status: "valid"}});
+        expect(new NoncePool(env, DIR).take()).toBe("next");
+    });
+
+    test("a Location naming one of the reply's own ancestors is not stored", async () => {
+        const env = await seededEnv();
+        const outer = "https://ca/cert/1";
+        env.objectStore.put({url: outer, type: "certificate", name: "", parent: ORDER, resource: {pem: "", chain: []}});
+        stubFetch(env, {body: "", headers: {Location: outer}});
+        const result = await submitRequest({
+            env, url: `${outer}/alt/1`, method: "POST", body: "{}", type: "certificate", parent: outer, directoryUrl: DIR,
+        });
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("one of its own ancestors");
+        expect(env.objectStore.get(outer).parent).toBe(ORDER);
+    });
+
+    test("a success whose body can't be read is returned with the exchange, and nothing is stored", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {status: 201, body: "<html>oops", headers: {Location: "https://ca/order/2", "Replay-Nonce": "next"}});
+        const result = await newOrder(env);
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("could not be read as type order");
+        expect(result.lastResponse).toMatchObject({status: 201, body: "<html>oops"});
+        expect(env.objectStore.get("https://ca/order/2")).toBeUndefined();
+        expect(new NoncePool(env, DIR).take()).toBe("next");
+    });
+
+    test("an embedded child whose URL belongs to something else leaves that object alone", async () => {
+        const env = await seededEnv();
+        stubFetch(env, {body: JSON.stringify({challenges: [{type: "http-01", url: ACCT, status: "valid"}]})});
+        const result = await submitRequest(
+            {env, url: AUTHZ, method: "POST", body: "{}", type: "authorization", parent: ORDER, directoryUrl: DIR});
+        expect(result.ok).toBe(true);
+        expect(env.objectStore.get(ACCT)).toMatchObject({type: "account", resource: {status: "valid"}});
+    });
+
+    test("a parent cycle already in storage doesn't hang the ancestor walk", async () => {
+        const env = await seededEnv();
+        env.objectStore.put({...env.objectStore.get(ORDER), parent: AUTHZ});
+        expect(findAncestor(env.objectStore, CHALL, "directory")).toBeNull();
+        expect(load(env, CHALL).accountUrl).toBeNull();
     });
 });
 

@@ -47,7 +47,7 @@ function prettyBody(body) {
 }
 
 /** @param {import("./acme.js").SubmitResult} result */
-function printExchange({ok, lastRequest: req, lastResponse: resp}) {
+function printExchange({ok, error, lastRequest: req, lastResponse: resp}) {
     console.log(`${req.method} ${req.url}`);
     for (const [k, v] of Object.entries(req.headers)) console.log(`${k}: ${v}`);
     console.log();
@@ -62,6 +62,7 @@ function printExchange({ok, lastRequest: req, lastResponse: resp}) {
     for (const [k, v] of resp.headers) console.log(`${k}: ${v}`);
     console.log();
     if (resp.body) console.log(`${prettyBody(resp.body)}\n`);
+    if (error) console.error(error);
 }
 
 // ---------------------------------------------------------------------------

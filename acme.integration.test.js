@@ -103,11 +103,13 @@ describe.skipIf(!reachable)("ACME flow against pebble", () => {
             expect(env.objectStore.get(ch.url)).toMatchObject({type: 'challenge', parent: authzUrl, key: 'test-key'});
         }
 
-        // 6. A challenge reloads on its own, signed by the same account.
-        const challengeUrl = authz.resource.challenges[0].url;
+        // 6. A challenge reloads on its own, signed by the same account. Pebble
+        // offers its challenges in no fixed order and not every type has a
+        // token, so ask for one by type.
+        const challengeUrl = authz.resource.challenges.find((ch) => ch.type === 'http-01').url;
         expect((await call(challengeUrl, 'reload')).ok).toBe(true);
         const challenge = env.objectStore.get(challengeUrl).resource;
-        expect(challenge.status).toBe('pending');
+        expect(challenge).toMatchObject({type: 'http-01', status: 'pending'});
         expect(challenge.token).toBeString();
     }, 30000);
 });
