@@ -10,6 +10,35 @@
  * @property {() => void} open - called when the label is clicked
  */
 
+/**
+ * Where each node goes in the tree: the id of its parent, or '' for the root.
+ * The nodes come from stored data, which isn't trusted to be a tree: a parent
+ * that doesn't exist, or a chain of parents that loops back on itself, puts
+ * the node at the root instead.
+ * @param {Array<{id: string, parent: string}>} nodes
+ * @returns {Map<string, string>}
+ */
+export function treeParents(nodes) {
+    const ids = new Set(nodes.map((n) => n.id));
+    /** @type {Map<string, string>} */
+    const parents = new Map();
+    for (const node of nodes) {
+        // '' always means the root, even if some node has '' for an id.
+        parents.set(node.id, node.parent !== '' && node.parent !== node.id && ids.has(node.parent) ? node.parent : '');
+    }
+    for (const node of nodes) {
+        const seen = new Set([node.id]);
+        for (let cur = parents.get(node.id); cur !== '' && cur !== undefined; cur = parents.get(cur)) {
+            if (seen.has(cur)) {
+                parents.set(node.id, '');
+                break;
+            }
+            seen.add(cur);
+        }
+    }
+    return parents;
+}
+
 /** Ids of collapsed nodes, kept here so collapsing survives a redraw. */
 const collapsed = new Set();
 
@@ -49,10 +78,11 @@ export function renderTreeview(nodes, selectedId) {
         items.set(node.id, li);
     }
 
+    const parents = treeParents(nodes);
     for (const node of nodes) {
-        const parent = items.get(node.parent);
+        const parent = items.get(parents.get(node.id) || null);
         if (node.parent !== '' && !parent) {
-            console.warn(`No parent '${node.parent}' for '${node.id}'; showing it at the root`);
+            console.warn(`No usable parent '${node.parent}' for '${node.id}'; showing it at the root`);
         }
         if (parent) parent.classList.add('hasChildren');
         (parent ? parent.lastElementChild : root).appendChild(items.get(node.id));

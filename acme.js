@@ -101,10 +101,58 @@ export function findAncestor(store, url, type) {
 }
 
 /**
+ * Whether `value` is an absolute http(s) URL: the only thing an object is ever
+ * stored at. URLs in replies are whatever the server sent, of any JSON type.
+ * @param {any} value
+ * @returns {value is string}
+ */
+export function isHttpUrl(value) {
+    if (typeof value !== 'string') return false;
+    try {
+        const {protocol} = new URL(value);
+        return protocol === 'http:' || protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * A URL from a response header (Location, Link), which may be relative to
+ * the request it answers. An absolute one is kept exactly as the server wrote
+ * it, since that is what the server will expect back (as a `kid`, say).
+ * @param {any} value
+ * @param {string} base - the URL the request was sent to
+ * @returns {string | null} null if it isn't an http(s) URL either way
+ */
+export function resolveUrl(value, base) {
+    if (isHttpUrl(value)) return value;
+    if (typeof value !== 'string' || value === '') return null;
+    try {
+        const resolved = new URL(value, base).href;
+        return isHttpUrl(resolved) ? resolved : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The account an object under `parent` belongs to, or failing that its
+ * directory: what has to match for two requests to be about the same object.
+ * @param {ObjectStore} store
+ * @param {string} parent
+ */
+function ownerOf(store, parent) {
+    return findAncestor(store, parent, 'account') ?? findAncestor(store, parent, 'directory') ?? '';
+}
+
+/**
  * Why a reply of `type` can't be stored at `url` under `parent`, or null if it
- * can. The URL comes from the server (its Location header), so it may name
- * something we already hold: storing over an object of another type, or over
- * one of the new object's own ancestors, would corrupt the tree.
+ * can. The URL may come from the server (a Location header), so it may name
+ * something we already hold. That is normal when it is the same thing: a
+ * server may answer newOrder with an order it already gave this account, or
+ * newAccount with the account a key already has. Storing over an object of
+ * another type, one belonging to another account or directory, or one of the
+ * new object's own ancestors, would corrupt the tree.
  * @param {ObjectStore} store
  * @param {string} url
  * @param {string} type
@@ -112,9 +160,13 @@ export function findAncestor(store, url, type) {
  * @returns {string | null}
  */
 function placementError(store, url, type, parent) {
+    if (!isHttpUrl(url)) return `not stored: ${JSON.stringify(url)} is not an http(s) URL`;
     const existing = store.get(url);
     if (existing && existing.type !== type) {
         return `not stored: the reply (type ${type}) is at ${url}, which is already stored with type ${existing.type}`;
+    }
+    if (existing && ownerOf(store, existing.parent) !== ownerOf(store, parent)) {
+        return `not stored: the reply (type ${type}) is at ${url}, which is already stored under ${ownerOf(store, existing.parent) || 'nothing'}`;
     }
     const seen = new Set();
     for (let cur = parent; cur && !seen.has(cur); cur = store.get(cur)?.parent) {
@@ -184,7 +236,10 @@ export function deleteObjectTree(env, url) {
  * @property {string | null} type - storage type of the reply; null when there is nothing to store
  * @property {string} parent - parent of the stored reply
  * @property {string} name - name of the stored reply
- * @property {string} [storeAt] - URL the reply is stored at if it has no Location; defaults to the request URL
+ * @property {boolean} [creates] - the reply is a new object, stored at the URL its Location header gives
+ *   (newAccount, newOrder, newAuthz); a server may answer with one it made earlier
+ * @property {string} [storeAt] - otherwise, the URL the reply is stored at: the object the request is about.
+ *   Defaults to the request URL
  */
 
 /** @param {Env} env @param {string} name */
@@ -224,7 +279,8 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @property {string | null} type - storage type for the reply; null to send without storing (e.g. newNonce)
  * @property {string} parent
  * @property {string} [name]
- * @property {string} [storeAt] - where to store a reply with no Location; defaults to `url`
+ * @property {boolean} [creates] - store the reply at its Location, which it must have
+ * @property {string} [storeAt] - otherwise, where to store the reply; defaults to `url`
  * @property {string} [key] - signing key name to record on the stored object
  * @property {string | null} [directoryUrl] - directory whose nonce pool gets the reply's Replay-Nonce
  */
@@ -233,7 +289,7 @@ export async function signText({env, key, protectedText, payloadText}) {
  * @typedef {Object} SubmitResult
  * @property {boolean} ok - the server accepted the request and, if there was a reply to store, it was stored
  * @property {string} [error] - why a reply the server sent with a success status was not stored
- * @property {string} targetUrl - where the reply was (or would have been) stored: its Location, else the request URL
+ * @property {string} targetUrl - where the reply was (or would have been) stored
  * @property {any} resource
  * @property {import("./storage.js").HttpRequestRecord} lastRequest
  * @property {import("./storage.js").HttpResponseRecord} lastResponse
@@ -243,13 +299,15 @@ export async function signText({env, key, protectedText, payloadText}) {
  * Send one HTTP request, signed or not: capture the exchange, harvest any
  * Replay-Nonce, and on success store the reply (parsed by its type's `ingest`)
  * along with each child it names (a stub, unless the reply embeds the child).
- * A successful reply that can't be stored (its body doesn't parse, or its
- * Location collides with another object) is returned with `error` set, so the
- * exchange can still be shown. Every request goes through here.
+ * A successful reply that can't be stored (its body doesn't parse, it should
+ * have a Location and has none, or the Location collides with another object)
+ * is returned with `error` set, so the exchange can still be shown. A reply
+ * that isn't creating anything is stored where the request says, whatever
+ * Location it carries. Every request goes through here.
  * @param {SubmitOpts} opts
  * @returns {Promise<SubmitResult>}
  */
-export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', storeAt = url, key, directoryUrl}) {
+export async function submitRequest({env, url, method, headers = {}, body = '', type, parent, name = '', creates = false, storeAt = url, key, directoryUrl}) {
     const hasBody = method !== 'GET' && method !== 'HEAD';
     const lastRequest = {method, url, headers, body: hasBody ? body : ''};
     const response = await env.fetch(url, hasBody ? {method, headers, body} : {method, headers});
@@ -266,12 +324,19 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
         contentType: response.headers.get('Content-Type'),
     };
 
-    const targetUrl = response.headers.get('Location') || storeAt;
+    let targetUrl = storeAt;
     let resource = null;
     /** @type {string | undefined} */
     let error;
+    if (creates) {
+        const location = response.headers.get('Location');
+        const resolved = resolveUrl(location, url);
+        if (location === null) error = `not stored: the reply has no Location to say where the new ${type} is`;
+        else if (resolved === null) error = `not stored: the reply's Location is not a URL: ${location}`;
+        targetUrl = resolved ?? url;
+    }
     if (response.ok && type) {
-        error = placementError(env.objectStore, targetUrl, type, parent) ?? undefined;
+        error = error ?? placementError(env.objectStore, targetUrl, type, parent) ?? undefined;
         if (!error) {
             try {
                 resource = classFor(type).ingest(text);
@@ -283,24 +348,31 @@ export async function submitRequest({env, url, method, headers = {}, body = '', 
     if (response.ok && type && !error) {
         // `csrKey` (which key signed this order's CSR) isn't part of any
         // response, so carry it over from the object being replaced.
-        const csrKey = env.objectStore.get(targetUrl)?.csrKey;
+        const replaced = env.objectStore.get(targetUrl);
         /** @type {StoredObject} */
         const stored = {
-            url: targetUrl, type, name, parent, resource, key, lastRequest, lastResponse,
-            ...(csrKey ? {csrKey} : {}),
+            // An object we already hold stays where it is in the tree.
+            url: targetUrl, type, name, parent: replaced ? replaced.parent : parent, resource, key, lastRequest, lastResponse,
+            ...(replaced?.csrKey ? {csrKey: replaced.csrKey} : {}),
         };
         env.objectStore.put(stored);
         for (const child of fromStored(stored, env).children()) {
+            // The reply may name anything at all as a child.
+            if (!isHttpUrl(child.url)) continue;
+            const childParent = child.parent ?? targetUrl;
             const existing = env.objectStore.get(child.url);
-            // A child we hold is only touched when the reply carries a newer copy of it,
-            // and never when the URL the reply gives it belongs to something else.
-            if (existing && (child.resource === undefined || existing.type !== child.type)) continue;
+            // A child we hold is left as it is (a server may reuse an authorization
+            // for a second order, and it stays under the first). It is only touched
+            // when this reply carries a newer copy of it, and then only if it really
+            // is this object's child and not something else the reply's URL belongs to.
+            if (existing && (child.resource === undefined || existing.type !== child.type || existing.parent !== childParent)) continue;
             env.objectStore.put({
-                url: child.url, type: child.type, name: '', parent: child.parent ?? targetUrl, key,
+                url: child.url, type: child.type, name: '', parent: childParent, key,
                 ...existing, resource: child.resource ?? null,
             });
         }
     }
+    if (!response.ok) error = undefined;
 
     return {ok: response.ok && !error, targetUrl, resource, lastRequest, lastResponse, ...(error ? {error} : {})};
 }
@@ -319,6 +391,8 @@ export const JOSE_HEADERS = {'Content-Type': 'application/jose+json'};
  */
 export async function sendRequest(env, request, payload = request.payload) {
     if (!request.authenticated) return submitRequest({env, ...request});
+    // Before a nonce is spent on it.
+    await loadKey(env, request.key);
     const nonce = new NoncePool(env, request.directoryUrl).take();
     if (nonce === null) throw new Error(`no nonce for ${request.directoryUrl}: run newNonce first`);
     const prot = await buildProtected({env, ...request, nonce});
@@ -357,9 +431,15 @@ function fields(resource, names) {
     return names.filter((n) => resource?.[n] !== undefined).map((n) => [n, String(resource[n])]);
 }
 
-/** @param {{type: string, value: string}} identifier */
+/** @param {{type: string, value: string}} identifier - or whatever a server put where one belongs */
 export function formatIdentifier(identifier) {
+    if (!identifier || typeof identifier !== 'object') return JSON.stringify(identifier) ?? '';
     return `${identifier.type}:${identifier.value}`;
+}
+
+/** Whether a Link header entry has `rel` among its (space-separated) relation types. @param {LinkHeader} link @param {string} rel */
+function hasRel(link, rel) {
+    return (link.params.rel || '').toLowerCase().split(/\s+/).includes(rel);
 }
 
 /**
@@ -495,11 +575,11 @@ export class AcmeDirectory extends AcmeObject {
                 return {...signed, authenticated: false, method: 'HEAD', payload: ''};
             // No account yet, so the key introduces itself.
             case 'newAccount':
-                return {...signed, kid: null, type: 'account', parent: this.url};
+                return {...signed, kid: null, type: 'account', parent: this.url, creates: true};
             case 'newOrder':
-                return {...signed, type: 'order'};
+                return {...signed, type: 'order', creates: true};
             case 'newAuthz':
-                return {...signed, type: 'authorization'};
+                return {...signed, type: 'authorization', creates: true};
             // revokeCert and keyChange reply with nothing worth storing.
             default:
                 return signed;
@@ -512,7 +592,7 @@ export class AcmeAccount extends AcmeObject {
     displayFields() {
         const r = this.resource;
         const out = fields(r, ['status', 'termsOfServiceAgreed']);
-        if (Array.isArray(r?.contact)) out.push(['contact', r.contact.join(', ')]);
+        if (Array.isArray(r?.contact)) out.push(['contact', r.contact.map(String).join(', ')]);
         return out;
     }
 
@@ -615,7 +695,8 @@ export class AcmeOrderList extends AcmeObject {
         const out = (Array.isArray(orders) ? orders : []).filter((url) => typeof url === 'string')
             .map((url) => ({url, label: 'order', type: 'order', parent: this.accountUrl ?? undefined}));
         for (const link of parseLinkHeaders(this.stored.lastResponse?.headers || [])) {
-            if (link.params.rel === 'next') out.push({url: link.url, label: 'next page', type: 'orders'});
+            const url = hasRel(link, 'next') ? resolveUrl(link.url, this.url) : null;
+            if (url) out.push({url, label: 'next page', type: 'orders'});
         }
         return out;
     }
@@ -636,9 +717,11 @@ export class AcmeOrder extends AcmeObject {
         /** @type {ChildRef[]} */
         const out = [];
         if (Array.isArray(r?.authorizations)) {
-            for (const url of r.authorizations) out.push({url, label: 'authorization', type: 'authorization'});
+            for (const url of r.authorizations) {
+                if (typeof url === 'string') out.push({url, label: 'authorization', type: 'authorization'});
+            }
         }
-        if (r?.certificate) out.push({url: r.certificate, label: 'certificate', type: 'certificate'});
+        if (typeof r?.certificate === 'string') out.push({url: r.certificate, label: 'certificate', type: 'certificate'});
         return out;
     }
 
@@ -647,8 +730,10 @@ export class AcmeOrder extends AcmeObject {
     methodEnabled(name) { return !!this.resource?.[name]; }
 
     request(method) {
-        if (method === 'finalize') return this.signedRequest(this.resource.finalize, 'order', {csr: ''});
-        return super.request(method);
+        if (method !== 'finalize') return super.request(method);
+        const url = this.resource?.finalize;
+        if (typeof url !== 'string') throw new Error('order has no finalize URL');
+        return this.signedRequest(url, 'order', {csr: ''});
     }
 
     /**
@@ -673,7 +758,8 @@ export class AcmeAuthorization extends AcmeObject {
     children() {
         const challenges = this.resource?.challenges;
         if (!Array.isArray(challenges)) return [];
-        return challenges.map((ch) => ({url: ch.url, label: ch.type, type: 'challenge', resource: ch}));
+        return challenges.filter((ch) => ch && typeof ch === 'object' && typeof ch.url === 'string')
+            .map((ch) => ({url: ch.url, label: typeof ch.type === 'string' ? ch.type : 'challenge', type: 'challenge', resource: ch}));
     }
 
     methodNames() { return ['deactivate']; }
@@ -787,7 +873,49 @@ export class AcmeChallenge extends AcmeObject {
  * @returns {string[]}
  */
 export function splitPemChain(pem) {
-    return pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+    const BEGIN = '-----BEGIN CERTIFICATE-----';
+    const END = '-----END CERTIFICATE-----';
+    /** @type {string[]} */
+    const out = [];
+    // One pass, whatever the server sent: a block with no end finishes the search.
+    for (let from = 0; ;) {
+        const begin = pem.indexOf(BEGIN, from);
+        const end = begin < 0 ? -1 : pem.indexOf(END, begin + BEGIN.length);
+        if (end < 0) return out;
+        from = end + END.length;
+        out.push(pem.slice(begin, from));
+    }
+}
+
+/**
+ * Split a header value on commas, except those inside "quoted strings" or <targets>.
+ * @param {string} value
+ * @returns {string[]}
+ */
+function splitOutsideQuotes(value) {
+    /** @type {string[]} */
+    const parts = [];
+    let start = 0;
+    let quoted = false;
+    let target = false;
+    for (let i = 0; i < value.length; i++) {
+        const c = value[i];
+        if (quoted) {
+            if (c === '\\') i++;
+            else if (c === '"') quoted = false;
+        } else if (target) {
+            if (c === '>') target = false;
+        } else if (c === '"') {
+            quoted = true;
+        } else if (c === '<') {
+            target = true;
+        } else if (c === ',') {
+            parts.push(value.slice(start, i));
+            start = i + 1;
+        }
+    }
+    parts.push(value.slice(start));
+    return parts;
 }
 
 /**
@@ -808,9 +936,7 @@ export function parseLinkHeaders(headers) {
     const out = [];
     for (const [name, value] of headers) {
         if (name.toLowerCase() !== 'link') continue;
-        // Split on commas that precede a `<…>` target, so commas inside quoted
-        // params stay with their entry.
-        for (const part of value.split(/,(?=\s*<)/)) {
+        for (const part of splitOutsideQuotes(value)) {
             const m = part.match(/<([^>]+)>\s*(.*)/);
             if (!m) continue;
             /** @type {Record<string, string>} */
@@ -914,8 +1040,9 @@ export class AcmeCertificate extends AcmeObject {
      */
     alternateLinks() {
         return parseLinkHeaders(this.stored.lastResponse?.headers || [])
-            .filter((l) => l.params.rel === 'alternate')
-            .map((l) => l.url);
+            .filter((l) => hasRel(l, 'alternate'))
+            .map((l) => resolveUrl(l.url, this.url))
+            .filter((url) => url !== null);
     }
 }
 

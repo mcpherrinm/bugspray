@@ -338,7 +338,9 @@ export class Composer {
                 type: this.request.type,
                 parent: this.request.parent,
                 name,
-                storeAt: this.request.storeAt,
+                creates: this.request.creates,
+                // Where the reply belongs is what the object said about its own request, not one whose URL was edited.
+                storeAt: this.url === this.request.url ? this.request.storeAt : undefined,
                 key: this.key || undefined,
                 directoryUrl: this.directoryUrl,
             });
