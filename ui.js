@@ -536,7 +536,8 @@ function termsOfService(value) {
 
 /** New Account. RFC 8555 §7.3. @type {FormBuilder} */
 function newAccountForm(f, obj, ctx) {
-    const meta = obj.directory?.resource?.meta || {};
+    const directory = obj.directory;
+    const meta = directory?.resource?.meta || {};
 
     // The account key mirrors the composer's "Signing key"; the two are kept in step.
     const picker = keyPicker('account-key', 'key');
@@ -552,7 +553,37 @@ function newAccountForm(f, obj, ctx) {
             genBtn.disabled = false;
         }
     });
-    picker.onChange = () => { genBtn.hidden = picker.value !== ''; };
+    // External account binding: the account key, MACed with a key the CA handed out.
+    const eabKid = textInput('eab-kid');
+    const eabMacKey = textInput('eab-mac-key');
+    eabKid.className = eabMacKey.className = 'mono';
+    const eabStatus = hintText('');
+    /** The binding for the fields and account key as they are now, if they make one. */
+    let binding;
+    let bindingSeq = 0;
+    const bind = async () => {
+        const seq = ++bindingSeq;
+        let made;
+        let problem = '';
+        if (eabKid.value !== '' && eabMacKey.value !== '' && picker.value !== '') {
+            try {
+                made = await directory.externalAccountBinding(picker.value, eabKid.value, eabMacKey.value);
+            } catch (e) {
+                problem = `${e.message || e}`;
+            }
+        }
+        if (seq !== bindingSeq) return;
+        binding = made;
+        eabStatus.innerText = problem;
+        f.dispatchEvent(new Event('change'));
+    };
+    eabKid.addEventListener('input', bind);
+    eabMacKey.addEventListener('input', bind);
+
+    picker.onChange = () => {
+        genBtn.hidden = picker.value !== '';
+        bind();
+    };
     picker.select.addEventListener('change', () => ctx.setKey(picker.value));
     ctx.onKeyChange = picker.choose;
     picker.row.appendChild(genBtn);
@@ -564,15 +595,17 @@ function newAccountForm(f, obj, ctx) {
     const tos = checkbox('tosAgreed', 'Agree to Terms of Service', termsOfService(meta.termsOfService));
     const existing = checkbox('onlyReturnExisting', 'Only return existing', 'Look up the account for this key');
 
-    f.append(formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row);
-    if (meta.externalAccountRequired) {
-        f.appendChild(el('p', {className: 'warnText'}, 'External Account Binding is required, but not implemented.'));
-    }
+    const optional = meta.externalAccountRequired ? '' : ' (optional)';
+    f.append(
+        formRow('Account key', picker.select, picker.row, status), contact.elt, tos.row, existing.row,
+        formRow(`External account key ID${optional}`, eabKid),
+        formRow(`External account MAC key, base64url${optional}`, eabMacKey, eabMacKey, eabStatus));
 
     return () => ({
         termsOfServiceAgreed: tos.box.checked,
         contact: contact.values(),
         onlyReturnExisting: existing.box.checked ? true : undefined,
+        externalAccountBinding: binding,
     });
 }
 

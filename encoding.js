@@ -16,6 +16,18 @@ export function b64url(bytes) {
 }
 
 /**
+ * The bytes of a base64url string. Padding and the standard alphabet are
+ * accepted too, since keys handed out by other tools come either way.
+ * @param {string} text
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function b64urlToBytes(text) {
+    const standard = text.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    if (!/^[A-Za-z0-9+/]*$/.test(standard) || standard.length % 4 === 1) throw new Error('not valid base64url');
+    return Uint8Array.from(atob(standard), (c) => c.charCodeAt(0));
+}
+
+/**
  * Wrap DER bytes in a PEM block with 64-character lines.
  * @param {ArrayBuffer | Uint8Array} der
  * @param {string} label - e.g. "CERTIFICATE REQUEST" or "PRIVATE KEY"

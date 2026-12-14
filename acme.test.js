@@ -1,4 +1,5 @@
 import {test, expect, describe} from "bun:test";
+import {createHmac} from "node:crypto";
 import {
     NoncePool, AcmeOrder, AcmeCertificate, AcmeChallenge, parseLinkHeaders,
     signText, submitRequest, sendRequest, deleteObjectTree, objectTree, findAncestor, rekeyAccount,
@@ -296,6 +297,37 @@ describe("submitRequest", () => {
         stubFetch(env, {body: '{"status":"processing"}'});
         await submitRequest({env, url: ORDER, method: "POST", body: "{}", type: "order", parent: ACCT, directoryUrl: DIR});
         expect(env.objectStore.get(ORDER)).toMatchObject({resource: {status: "processing"}, csrKey: "cert1"});
+    });
+});
+
+describe("external account binding", () => {
+    const MAC_KEY = "zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W";
+    const directory = (env) => /** @type {import("./acme.js").AcmeDirectory} */ (load(env, DIR));
+
+    test("is a JWS over the account's public key, MACed with the CA's key, for the newAccount URL", async () => {
+        const env = await seededEnv();
+        const eab = await directory(env).externalAccountBinding("k1", "kid-1", MAC_KEY);
+        expect(JSON.parse(unb64url(eab.protected))).toEqual({alg: "HS256", kid: "kid-1", url: "https://ca/new-acct"});
+        expect(JSON.parse(unb64url(eab.payload))).toEqual(
+            await publicJwk(env.subtle, (await env.keyStore.get("k1")).publicKey));
+        // Checked against another implementation of HMAC-SHA256.
+        const mac = createHmac("sha256", Buffer.from(MAC_KEY, "base64url")).update(`${eab.protected}.${eab.payload}`);
+        expect(eab.signature).toBe(mac.digest("base64url"));
+    });
+
+    test("takes the MAC key padded or in the standard alphabet too", async () => {
+        const env = await seededEnv();
+        const key = Buffer.from("/+/+key bytes that need both alphabets?>");
+        const plain = await directory(env).externalAccountBinding("k1", "kid", key.toString("base64url"));
+        expect(await directory(env).externalAccountBinding("k1", "kid", key.toString("base64"))).toEqual(plain);
+        expect(key.toString("base64")).toMatch(/[+/]/);
+    });
+
+    test("says what is wrong with a MAC key or an account key it can't use", async () => {
+        const env = await seededEnv();
+        await expect(directory(env).externalAccountBinding("k1", "kid", "not base64!")).rejects.toThrow("not valid base64url");
+        await expect(directory(env).externalAccountBinding("k1", "kid", "")).rejects.toThrow("MAC key is empty");
+        await expect(directory(env).externalAccountBinding("nope", "kid", MAC_KEY)).rejects.toThrow("no key named nope");
     });
 });
 
