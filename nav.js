@@ -39,6 +39,32 @@ export function treeParents(nodes) {
     return parents;
 }
 
+/**
+ * The URL fragment for a page, so it can be linked to and found again by
+ * Back and Forward: the page's tree id, escaped only as far as a fragment
+ * needs, so an object's URL stays readable. No id (the page with nothing
+ * selected) is no fragment.
+ * @param {string | null} id
+ * @returns {string} '' or '#…'
+ */
+export function pageHash(id) {
+    return id === null || id === '' ? '' : '#' + encodeURI(id).replaceAll('#', '%23');
+}
+
+/**
+ * The tree id a fragment names: the inverse of `pageHash`. A fragment that
+ * can't be decoded names nothing.
+ * @param {string} hash - `location.hash`
+ * @returns {string | null}
+ */
+export function hashPage(hash) {
+    try {
+        return decodeURIComponent(hash.replace(/^#/, '')) || null;
+    } catch {
+        return null;
+    }
+}
+
 /** Ids of collapsed nodes, kept here so collapsing survives a redraw. */
 const collapsed = new Set();
 
