@@ -1,4 +1,4 @@
-import {renderTreeview} from "./nav.js";
+import {renderTreeview, pageHash, hashPage} from "./nav.js";
 import {buildBrowserEnv} from "./browserEnv.js";
 import {
     NoncePool, fromStored, formatIdentifier,
@@ -46,7 +46,9 @@ export function setup() {
             newDirectory();
         });
     });
-    newDirectory();
+    // Back, Forward and a hand-edited fragment all arrive here.
+    window.addEventListener('popstate', route);
+    route();
 }
 
 // ---------------------------------------------------------------------------
@@ -75,10 +77,38 @@ function renderTree() {
     renderTreeview(nodes, selected);
 }
 
-/** @param {string | null} id */
+/** True while `route` is showing the page the address bar already names. */
+let routing = false;
+
+/**
+ * Mark a page as the one in the centre pane, and put it in the address bar.
+ * Going somewhere new is a history entry, so Back returns from it; a page
+ * shown in place of one the address named but we don't have replaces that entry.
+ * @param {string | null} id
+ */
 function select(id) {
     selected = id;
+    if (hashPage(location.hash) !== id) {
+        const url = pageHash(id) || location.pathname + location.search;
+        if (routing) history.replaceState(null, '', url);
+        else history.pushState(null, '', url);
+    }
     renderTree();
+}
+
+/** Show the page the address bar's fragment names, or Add Directory if we have no such page. */
+function route() {
+    const id = hashPage(location.hash);
+    const key = id?.startsWith('key:') ? id.slice('key:'.length) : null;
+    routing = true;
+    try {
+        if (id === KEYS_ID) renderKeysPage();
+        else if (key !== null && env.keyStore.list().includes(key)) renderKeyPage(key);
+        else if (id !== null && store.get(id)) viewObject(id);
+        else newDirectory();
+    } finally {
+        routing = false;
+    }
 }
 
 /** What to call the types whose URL says nothing useful: there is only one of each under its parent. */
