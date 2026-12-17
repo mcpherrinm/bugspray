@@ -409,7 +409,8 @@ function renderGeneric(obj) {
     /** @type {Array<[string, string | Node]>} */
     const fields = [...obj.displayFields()];
     if (obj.type === 'account' && obj.keyName) fields.push(['account key', keyLink(obj.keyName)]);
-    if (obj.stored.csrKey) fields.push(['certificate key', keyLink(obj.stored.csrKey)]);
+    const certKey = obj.type === 'certificate' ? /** @type {AcmeCertificate} */ (obj).certificateKey : obj.stored.csrKey;
+    if (certKey) fields.push(['certificate key', keyLink(certKey)]);
     if (fields.length > 0) d.appendChild(fieldList(fields));
 
     const kids = obj.children();
